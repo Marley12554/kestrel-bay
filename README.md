@@ -4,6 +4,12 @@ A single-player Godot open world set in a compressed New York harbor. Start in O
 
 **[Play Kestrel Bay](https://marley12554.github.io/kestrel-bay/)** · **[Play the original HTML edition](https://marley12554.github.io/kestrel-bay/classic/)**
 
+## Midtown Manhattan
+
+Open [the Midtown project](preview/project.godot) in Godot 4.7.1 or run `godot --path preview` from the repository root. Start at Fifth Avenue and West 34th Street and press F to toggle free flight. See the [Midtown controls and map sources](preview/README.md).
+
+The Pages build exports Kestrel Bay at the site root, Classic at `classic/`, Midtown at `midtown/` and the separately pinned Fifth Avenue preview at `fifth-avenue/`. The two Godot projects have separate scenes and saves.
+
 ## Controls
 
 | Input | Action |

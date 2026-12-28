@@ -1,0 +1,182 @@
+extends SceneTree
+
+var checks := 0
+var failures := 0
+
+func check(ok: bool, description: String) -> void:
+	checks += 1
+	if not ok:
+		failures += 1
+		printerr("FAIL ", description)
+
+func _initialize() -> void:
+	run.call_deferred()
+
+func run() -> void:
+	var scene = load("res://map.tscn").instantiate()
+	root.add_child(scene)
+	await physics_frame
+	scene.set_physics_process(false)
+	var block = scene.block
+	block.set_physics_process(false)
+	var eye: Transform3D = scene.camera.transform
+	scene.toggle_body()
+	check(scene.body.visible, "freecam leaves the figure on the sidewalk")
+	scene.fly(Vector3.FORWARD, 1.0)
+	scene.toggle_body()
+	check(scene.camera.transform.is_equal_approx(eye), "return to the same viewpoint")
+	scene.interact()
+	check(scene.driving, "enter car at spawn")
+	# Drive a closed loop with the ordinary steering and collision controller.
+	var car = block.parked
+	var start: Vector3 = car.position
+	var goals := [Vector2(86,26), Vector2(83,36), Vector2(77,40), Vector2(-210,40), Vector2(-221,36), Vector2(-225,25), Vector2(-225,-36), Vector2(-221,-42), Vector2(-208,-43), Vector2(74,-43), Vector2(83,-40), Vector2(88,-33)]
+	for dest in goals:
+		for step in 4000:
+			var delta: Vector2 = dest - Vector2(car.position.x,car.position.z)
+			if delta.length()<3.1: break
+			var angle := wrapf(atan2(-delta.x,-delta.y)-car.rotation.y,-PI,PI)
+			block.drive(1.0/60, .55, clampf(-angle*2.4,-1,1))
+		check(Vector2(car.position.x,car.position.z).distance_to(dest)<3.1,"drive to "+str(dest))
+		if failures: break
+	check(car.position.distance_to(start)<7, "complete the circuit")
+	block.driver_speed=0
+	scene.interact()
+	check(not scene.driving,"exit a stopped car")
+	# Time a crossing at the normal on-foot speed, between the two curbs.
+	var walker: CharacterBody3D = scene.walker
+	walker.position = block.to_global(Vector3(90.5,.15,-56.6))
+	var origin := walker.position
+	scene.yaw = block.rotation.y + PI/2
+	movement_key(KEY_W,true)
+	for tick in 536:
+		scene._physics_process(1.0/60)
+	check(absf(walker.position.distance_to(origin)-19.0)<.12, "walk the crossing from rest in 8.9 seconds")
+	walker.position = origin
+	walker.velocity = Vector3.ZERO
+	movement_key(KEY_SHIFT,true)
+	for tick in 174:
+		scene._physics_process(1.0/60)
+	check(absf(walker.position.distance_to(origin)-19.0)<.12, "sprint the crossing from rest in 2.9 seconds")
+	movement_key(KEY_SHIFT,false)
+	movement_key(KEY_W,false)
+	# Push into the actual stationary sedan at several angles. Its face must
+	# preserve the requested fraction of tangential speed on both sides.
+	car.position = Vector3(88.7, .035, -31.6)
+	car.rotation.y = PI
+	await physics_frame
+	await physics_frame
+	var side: Vector3 = car.global_basis.x
+	var along: Vector3 = car.global_basis.z
+	var speeds: Array[float] = []
+	for degrees in [0, 5, 20, 45, -20]:
+		walker.global_position = car.global_position + side * 1.24 + Vector3.UP * .13
+		walker.velocity = Vector3.ZERO
+		var angle := deg_to_rad(degrees)
+		var heading := -side * cos(angle) + along * sin(angle)
+		for tick in 38:
+			scene.walk(heading, false, 1.0/60)
+		var before: Vector3 = walker.position
+		var phase: float = scene.stride.phase
+		for tick in 8:
+			scene.walk(heading, false, 1.0/60)
+		var actual := (walker.position-before).dot(along)*7.5
+		check(absf((walker.position-before).dot(side))<.002, "sedan blocks inward movement")
+		speeds.append(actual)
+		var expected: float = scene.stride.WALK_SPEED * sin(angle)
+		check(absf(actual-expected)<.10, "proportional tangent at %d degrees: %.3f" % [degrees,actual])
+		if degrees == 0:
+			check(is_equal_approx(phase, scene.stride.phase) and scene.stride.activity == 0, "no steps or bob pushing into sedan")
+	check(speeds[1]<speeds[2] and speeds[2]<speeds[3], "gradual movement along sedan")
+	scene.stride.reset()
+	check(not scene.stride.blur.visible and scene.camera.h_offset==0 and scene.camera.v_offset==0,"reset camera on leaving foot mode")
+	var waited := false
+	var yielded := false
+	var turned := false
+	var crossed := false
+	var first_walker: Vector3 = block.walkers[0].node.position
+	block.batch_walkers()
+	var expected_parts := 0
+	var drawn_parts := 0
+	for person in block.walkers:
+		expected_parts += person.node.get_child_count()
+	for batch in block.get_node("Crowd").get_children():
+		drawn_parts += batch.multimesh.instance_count
+	check(drawn_parts == expected_parts and block.get_node("Crowd").get_child_count() < block.walkers.size(), "every pedestrian part is included in the shared draws")
+	for frame in 3600:
+		block._physics_process(1.0/60)
+		waited = waited or (absf(block.distance-block.cross_stop)<.15 and block.vehicle_signal(true)==0)
+		yielded = yielded or (absf(block.distance-block.yield_point)<.15 and block.crossing_busy())
+		turned = turned or (block.taxi.position.x<62 and absf(block.taxi.position.z+49.6)<.8)
+		crossed = crossed or block.walkers[0].node.position.distance_to(first_walker)>20
+	check(waited,"taxi stops at red")
+	check(yielded,"taxi yields to pedestrians")
+	check(turned,"taxi exits turn in the westbound lane")
+	check(crossed,"pedestrian completes crossing")
+	if DisplayServer.get_name() != "headless":
+		var person: Dictionary = block.walkers[0]
+		var posed := true
+		for draw in person.draw_parts:
+			var transform: Transform3D = draw[0].get_instance_transform(draw[1])
+			posed = posed and transform.is_equal_approx(person.node.transform * draw[2].transform)
+		check(posed, "shared draws follow the moving pedestrian and its limbs")
+	scene.queue_free()
+	await process_frame
+	await winter_stride_checks()
+	await process_frame
+	await process_frame
+	# Allow the audio mixer to release the freed scenes' playback streams.
+	await create_timer(0.5).timeout
+	print(checks," Midtown checks, ",failures," failures")
+	quit(1 if failures else 0)
+
+func movement_key(code: Key, pressed: bool) -> void:
+	var event := InputEventKey.new()
+	event.physical_keycode = code
+	event.keycode = code
+	event.pressed = pressed
+	Input.parse_input_event(event)
+	Input.flush_buffered_events()
+
+func winter_stride_checks() -> void:
+	var scene = load("res://winter/night.tscn").instantiate()
+	root.add_child(scene)
+	await physics_frame
+	scene.set_physics_process(false)
+	var start: Vector3 = scene.walker.position
+	var heading: Vector3 = Basis(Vector3.UP, scene.yaw) * Vector3.FORWARD
+	for i in 360:
+		scene.walk(heading, false, 1.0/60)
+	var displacement: Vector3 = scene.walker.position - start
+	check(displacement.dot(heading)>12.5 and displacement.cross(heading).length()<.02, "first six seconds of walking clear the parked car")
+	var winter = scene.get_node("Winter")
+	var road: Vector3 = scene.block.to_global(Vector3(81, 0, -45.8))
+	var bank: Vector3 = scene.block.to_global(Vector3(90.45,0,6))
+	check(scene.stride.ROADS.get_bitv(Vector2i(floori(road.x)+1350, floori(road.z)+1500)), "road mask matches the Fifth Avenue intersection")
+	check(winter.snow_underfoot(bank,false)==1.0 and winter.snow_underfoot(road,true)<.5, "snow bank and plowed asphalt sound different")
+	check(scene.stride.snow_steps.size()==5 and scene.stride.hard_steps.size()==5, "load varied clips for both surfaces")
+	scene.stride.play_step(bank,0,2)
+	check(scene.stride.snow.stream in scene.stride.snow_steps,"snow footfall uses snow audio")
+	scene.stride.play_step(road,1,7)
+	check(scene.stride.pavement.stream in scene.stride.hard_steps,"road footfall uses pavement audio")
+	for i in 60:
+		scene.walk(heading, true, 1.0/60)
+	check(scene.stride.blur.visible and scene.camera.fov>scene.stride.base_fov,"peripheral blur and FOV respond at sprint speed")
+	var previous: float = scene.camera.fov
+	var smooth_return := true
+	for tick in 96:
+		scene.walk(heading, false, 1.0/60)
+		var drop: float = previous - scene.camera.fov
+		smooth_return = smooth_return and drop >= -0.001 and drop < 0.13
+		previous = scene.camera.fov
+		if tick == 14:
+			check(scene.camera.fov > scene.stride.base_fov + 3.0 and scene.walker.velocity.length() < 2.2, "camera eases back independently of braking")
+	check(smooth_return and absf(scene.camera.fov-scene.stride.base_fov)<0.04,"sprint FOV settles gently without overshoot")
+	for tick in 36:
+		scene.walk(heading,true,1.0/60)
+	scene.set_motion_level(0)
+	scene.walk(heading,true,1.0/60)
+	check(not scene.stride.blur.visible and scene.camera.v_offset==0 and scene.camera.h_offset==0 and scene.camera.fov==scene.stride.base_fov,"camera motion off leaves footsteps independent")
+	scene.toggle_body()
+	check(not scene.stride.blur.visible and not scene.stride.snow.playing and not scene.stride.pavement.playing,"freecam clears the walking effects")
+	scene.queue_free()

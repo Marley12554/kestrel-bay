@@ -44,7 +44,16 @@ jobs:
           export GODOT_BIN="$HOME/.local/bin/godot"
           node scripts/godot.cjs test
           node scripts/build.cjs
-      # Pin the optional snow block independently from the classic desktop game.
+      - name: Test and export the merged Midtown freecam
+        run: |
+          set -eu
+          destination="$GITHUB_WORKSPACE/dist/site/midtown"
+          mkdir -p "$destination"
+          ~/.local/bin/godot --headless --path preview --editor --import --quit
+          ~/.local/bin/godot --headless --path preview --script ../tests/midtown-block.gd
+          ~/.local/bin/godot --headless --path preview --export-release Web "$destination/index.html"
+          test -s "$destination/index.pck" && test -s "$destination/index.wasm"
+      # The published Fifth Avenue build includes later sedan and lighting changes.
       - name: Check out the tested Fifth Avenue preview
         uses: actions/checkout@v6
         with:

@@ -2,3 +2,4 @@
 dist/
 node_modules/
 godot-prototype/.godot/
+preview/.godot/
