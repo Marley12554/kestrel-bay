@@ -1,0 +1,10 @@
+Midtown and Kestrel Bay architecture
+
+Poly Haven CC0 materials • https://polyhaven.com/license
+Brick Wall 005 • https://polyhaven.com/a/brick_wall_005
+Large Sandstone Blocks • https://polyhaven.com/a/large_sandstone_blocks
+Marble Tiles • https://polyhaven.com/a/marble_tiles
+
+Each material uses the 1K color, OpenGL normal and roughness maps.
+The existing survey supplies the Midtown walls. Roof additions, glass
+selection, interiors and furnishings are artistic interpretations.

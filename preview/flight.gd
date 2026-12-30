@@ -4,6 +4,10 @@ extends Node3D
 @onready var block = $Block
 @onready var walker: CharacterBody3D = $Walker
 var driving := false
+var extras
+var suspension
+var sensitivity := .0026
+var jump_velocity := 0.0
 var can_enter_car := false
 @onready var camera: Camera3D = $Camera
 @onready var body: Node3D = $Body
@@ -35,6 +39,8 @@ func _ready() -> void:
 	camera.look_at(block.to_global(Vector3(65.5,5.8,-1.5)))
 	yaw = camera.rotation.y
 	pitch = camera.rotation.x
+	if OS.has_feature("windows") and not has_node("Winter") and RenderingServer.get_current_rendering_method() == "forward_plus":
+		load("res://daylight.gd").apply(self)
 	if OS.has_feature("web"):
 		web = JavaScriptBridge.get_interface("window")
 		warmup_frame = 0
@@ -62,20 +68,24 @@ func _release() -> void:
 
 func look(delta: Vector2) -> void:
 	if driving: return
-	yaw -= delta.x * .0026
-	pitch = clampf(pitch - delta.y * .0026, -1.53, 1.53)
+	yaw -= delta.x * sensitivity
+	pitch = clampf(pitch - delta.y * sensitivity, -1.53, 1.53)
 	camera.rotation = Vector3(pitch, yaw, 0)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if warmup_frame >= 0: return
 	if not web and event is InputEventKey and event.pressed and not event.echo and event.physical_keycode in [KEY_V, KEY_ESCAPE]:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	elif not web and event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_H:
+		hud_visible = not hud_visible
 	elif not web and event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_B:
 		set_motion_level((motion_setting + 2) % 3)
 	elif event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_F:
 		toggle_body()
 	elif event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_E:
 		if not body.visible: interact()
+	elif extras and event is InputEventKey and event.pressed and not event.echo:
+		extras.handle_key(event.physical_keycode)
 	elif event is InputEventScreenTouch:
 		if event.pressed and look_finger == -1:
 			look_finger = event.index
@@ -98,6 +108,8 @@ func mouse_captured() -> bool:
 	return bool(web.midtownLocked) if web else Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
 
 func toggle_body() -> void:
+	if extras and extras.doors.inside: return
+	if jump_velocity != 0: return
 	if driving:
 		return
 	stride.reset()
@@ -192,21 +204,25 @@ func fly(dir: Vector3, elapsed: float) -> void:
 	if (camera.position.y <= MIN_HEIGHT + 0.001 and motion.y < 0.0) or (camera.position.y >= MAX_HEIGHT - 0.001 and motion.y > 0.0):
 		motion.y = 0.0
 	camera.position += motion.normalized() * speed_mph * METRES_PER_SECOND_PER_MPH * elapsed
-	camera.position = camera.position.clamp(Vector3(-1350, MIN_HEIGHT, -1500), Vector3(1350, MAX_HEIGHT, 1500))
+	if extras and extras.wide:
+		camera.position = camera.position.clamp(Vector3(-2280, MIN_HEIGHT, -5100), Vector3(2260, MAX_HEIGHT, 1460))
+	else:
+		camera.position = camera.position.clamp(Vector3(-1350, MIN_HEIGHT, -1500), Vector3(1350, MAX_HEIGHT, 1500))
 
 
 func update_hud() -> void:
 	if web: web.midtownStreetMode("drive" if driving else ("fly" if body.visible else "walk"), can_enter_car)
 
 func interact() -> void:
-	if body.visible: return
+	if extras and extras.doors.inside: return
+	if body.visible or jump_velocity != 0: return
 	if driving:
 		if absf(block.driver_speed)>1.1: return
 		var side: Vector3 = block.parked.global_basis.x
 		var exit_at: Vector3 = block.parked.global_position + side*1.65
 		var params := PhysicsShapeQueryParameters3D.new()
 		params.shape = $Walker/Shape.shape
-		params.collision_mask = 3
+		params.collision_mask = walker.collision_mask
 		var space := get_world_3d().direct_space_state
 		var clear := false
 		for offset in [side, -side, block.parked.global_basis.z*1.8]:
@@ -216,7 +232,7 @@ func interact() -> void:
 				clear = true
 				break
 		if not clear: return
-		walker.global_position = Vector3(exit_at.x,.15,exit_at.z)
+		walker.global_position = Vector3(exit_at.x,.15+ground(exit_at),exit_at.z)
 		driving = false
 		block.driver_speed=0
 		pitch=0
@@ -229,19 +245,48 @@ func interact() -> void:
 	block.driven=driving
 	update_hud()
 
+func ground(at: Vector3) -> float:
+	if extras and extras.doors.inside: return 0.
+	return extras.bay.floor_at(at) if extras and extras.wide else 0.0
+
 func _physics_process(dt: float) -> void:
 	if warmup_frame >= 0: return
 	if driving:
 		var dir:=input_direction()
+		if extras and Input.is_physical_key_pressed(KEY_SPACE):
+			dir.z = 0
+			block.driver_speed = move_toward(block.driver_speed,0,11*dt)
 		block.drive(dt,-dir.z,dir.x)
+		if extras and extras.wide:
+			var ramp := ground(block.parked.position)
+			if ramp < -1:
+				extras.recover()
+				return
+			block.parked.position.y = ramp + .09
 		var car: Transform3D=block.parked.global_transform
-		camera.position=car*Vector3(0,3.4,6.6)
-		camera.look_at(car*Vector3(0,.93,-4))
+		if extras and extras.car_view!=0:
+			var offset:=Vector3(3.5,1.65,4.65) if extras.car_view==1 else Vector3(4.15,.81,-2.85)
+			camera.position=car*offset
+			camera.look_at(car*Vector3(0,.71,-.42))
+		else:
+			camera.position=car*Vector3(0,3.4,6.6)
+			camera.look_at(car*Vector3(0,.93,-4))
 	elif not body.visible:
 		var input:=input_direction()
 		var flat:=Basis(Vector3.UP,yaw)*Vector3(input.x,0,input.z).limit_length(1.0)
 		var sprint := Input.is_physical_key_pressed(KEY_SHIFT) or (web != null and bool(web.midtownSprint))
+		var height:=walker.position.y - ground(walker.position) - .15
+		if jump_velocity != 0 or height > .001:
+			jump_velocity -= 15*dt
+			height = maxf(0.,height+jump_velocity*dt)
+			if height <= .001: jump_velocity = 0
 		walk(flat, sprint, dt)
+		if extras:
+			var level:=ground(walker.position)
+			if level < -1:
+				extras.recover()
+				return
+			walker.position.y = level + .15 + maxf(0.,height)
 	block.street_user=block.to_local(walker.global_position)
 
 func walk(direction: Vector3, sprint: bool, dt: float) -> void:

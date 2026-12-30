@@ -6,6 +6,12 @@ A single-player Godot open world set in a compressed New York harbor. Start in O
 
 ## Midtown Manhattan
 
+### Unreal Engine 5.9 for Windows
+
+Clone the repository with Git LFS installed, then run `git lfs pull` from the repository root to fetch the Midtown map. Open **Play NYC.cmd** to build and launch the game. The first launch requires the Unreal C++ build tools. Press **H** for controls or **F11** for fullscreen. See the [Unreal guide](MidtownCity/README.md) for driving, navigation and graphics settings.
+
+### Godot
+
 Open [the Midtown project](preview/project.godot) in Godot 4.7.1 or run `godot --path preview` from the repository root. Start at Fifth Avenue and West 34th Street and press F to toggle free flight. See the [Midtown controls and map sources](preview/README.md).
 
 The Pages build exports Kestrel Bay at the site root, Classic at `classic/`, Midtown at `midtown/` and the separately pinned Fifth Avenue preview at `fifth-avenue/`. The two Godot projects have separate scenes and saves.

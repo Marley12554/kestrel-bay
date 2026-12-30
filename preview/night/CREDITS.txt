@@ -1,0 +1,19 @@
+Midtown Freecam • Windows night scene
+
+The full Kestrel Bay map uses the game's own new_york.json from
+godot-prototype/bay/data. Its dimensions and road spacing differ from
+the survey in Midtown. Both maps use metres. The map switch keeps
+the same car, controls, session rewards, weather and time of day.
+
+Poly Haven • CC0 • https://polyhaven.com/license
+Asphalt 02 • https://polyhaven.com/a/asphalt_02
+2K diffuse, OpenGL normal, roughness, displacement and occlusion maps
+Boulder 01 • https://polyhaven.com/a/boulder_01
+glTF mesh with 1K albedo, packed material and OpenGL normal textures
+Qwantani Night Pure Sky • https://polyhaven.com/a/qwantani_night_puresky
+2K EXR panorama, color graded in sky.gdshader
+
+See ../winter/CREDITS.txt for the survey, PBR sedan and other shared assets.
+The sedan has a new metallic paint material and dynamic headlights.
+Google Maps was used for visual reference at Fifth Avenue and West 34th Street.
+No Google images or map tiles are bundled.

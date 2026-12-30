@@ -14,10 +14,17 @@ window/stretch/mode="canvas_items"
 window/stretch/aspect="expand"
 [rendering]
 renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.windows="forward_plus"
 renderer/rendering_method.macos="forward_plus"
 renderer/rendering_method.mobile="mobile"
 renderer/rendering_method.web="gl_compatibility"
 rendering_device/driver.macos="metal"
 environment/defaults/default_clear_color=Color(0.68,0.79,0.83,1)
 lights_and_shadows/directional_shadow/size=2048
+lights_and_shadows/directional_shadow/size.windows=4096
+lights_and_shadows/directional_shadow/soft_shadow_filter_quality.windows=4
+textures/default_filters/anisotropic_filtering_level.windows=4
+anti_aliasing/quality/use_taa.windows=true
+environment/ssao/quality.windows=3
+environment/ssil/quality.windows=2
 textures/vram_compression/import_etc2_astc=true

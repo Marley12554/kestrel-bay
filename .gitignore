@@ -3,3 +3,12 @@ dist/
 node_modules/
 godot-prototype/.godot/
 preview/.godot/
+MidtownCity/.vs/
+MidtownCity/Binaries/
+MidtownCity/DerivedDataCache/
+MidtownCity/Intermediate/
+MidtownCity/Saved/
+MidtownCity/*.sln
+MidtownCity/**/*.pyc
+MidtownCity/**/__pycache__/
+MergeTools/

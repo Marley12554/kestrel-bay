@@ -27,6 +27,17 @@ func run() -> void:
 	check(scene.camera.transform.is_equal_approx(eye), "return to the same viewpoint")
 	scene.interact()
 	check(scene.driving, "enter car at spawn")
+	if scene.extras:
+		var extras = scene.extras
+		extras.handle_key(KEY_R)
+		check(not extras.rain.visible and extras.surfaces[0].get_shader_parameter("wetness")==0.0,"clear streets")
+		extras.handle_key(KEY_R)
+		check(extras.rain.visible and extras.surfaces[0].get_shader_parameter("wetness")==1.0,"rain and puddles")
+		extras.handle_key(KEY_O)
+		check(not extras.env.ssao_enabled,"toggle AO")
+		extras.handle_key(KEY_O)
+		extras.handle_key(KEY_2)
+		check(scene.driving and extras.checkpoint==0,"start timed circuit")
 	# Drive a closed loop with the ordinary steering and collision controller.
 	var car = block.parked
 	var start: Vector3 = car.position
@@ -36,10 +47,13 @@ func run() -> void:
 			var delta: Vector2 = dest - Vector2(car.position.x,car.position.z)
 			if delta.length()<3.1: break
 			var angle := wrapf(atan2(-delta.x,-delta.y)-car.rotation.y,-PI,PI)
-			block.drive(1.0/60, .55, clampf(-angle*2.4,-1,1))
+			block.drive(1.0/60, 6.16/block.top_speed, clampf(-angle*2.4,-1,1))
+			if scene.extras: scene.extras._process(1.0/60)
 		check(Vector2(car.position.x,car.position.z).distance_to(dest)<3.1,"drive to "+str(dest))
 		if failures: break
 	check(car.position.distance_to(start)<7, "complete the circuit")
+	if scene.extras:
+		check(scene.extras.cash==650 and scene.extras.checkpoint==-1,"timed circuit payout")
 	block.driver_speed=0
 	scene.interact()
 	check(not scene.driving,"exit a stopped car")

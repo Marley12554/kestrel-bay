@@ -28,6 +28,8 @@ var cross_stop := 0.0
 var yield_point := 0.0
 var driven := false
 var driver_speed := 0.0
+var top_speed := 11.2 # metres per second
+var highway := false
 var steer := 0.0
 var street_user := Vector3.INF
 const BODY := preload("res://body.tscn")
@@ -200,6 +202,7 @@ func make_streets() -> void:
 			build_signal(Vector3(x,0,z),x<81,z < -45.8)
 
 func snow(x: float,z: float,i: int) -> void:
+	if OS.has_feature("windows") and RenderingServer.get_current_rendering_method() == "forward_plus": return
 	if get_parent().has_node("Winter"): return
 	var length:=3.75+.42*cos(i*1.4)
 	var along_fifth:=is_equal_approx(x,71.5) or is_equal_approx(x,90.5)
@@ -445,8 +448,9 @@ func _physics_process(dt: float) -> void:
 	update_taxi(dt)
 
 func drive(dt: float, throttle: float, turn: float) -> void:
-	var goal:=throttle*(11.2 if throttle>0 else 3.8)
-	var accel:=8.2 if driver_speed*throttle<0 else (3.8 if throttle!=0 else 2.8)
+	var goal:=clampf(throttle,-1.,1.)*(top_speed if throttle>0 else 3.8)
+	var accel:=12.0 if driver_speed*throttle<0 else ((7.4 if highway else 3.8) if throttle!=0 else 2.8)
+	if top_speed>11.2: turn*=minf(1.,10./maxf(absf(driver_speed),1.))
 	driver_speed=move_toward(driver_speed,goal,accel*dt)
 	steer=move_toward(steer,turn*.52,1.8*dt)
 	var prev_yaw:=parked.rotation.y
