@@ -1,0 +1,134 @@
+[
+  {
+    "type": "Town",
+    "file": "executive-sedan.glb",
+    "sha256": "ebee0b15f33ea53442b8f0b803cceacba636f935bdc89b78220f4d18671b408c",
+    "credit": "\"Executive Sedan\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://models.vinish.dev/realistic-cars/executive-sedan.glb",
+    "page": "https://vinish.dev/free-3d-models/realistic-cars#executive-sedan",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 137493,
+    "distant": 55701
+  },
+  {
+    "type": "Taxi",
+    "file": "premium-work-vehicles_city-taxi.glb",
+    "sha256": "7fe8c6a20e7b243996e1fa8fb1c8a0afd09573699115aa59fb45f40e34ac6062",
+    "credit": "\"City Taxi\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-work-vehicles/city-taxi.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-work-vehicles#city-taxi",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 176317,
+    "distant": 68062
+  },
+  {
+    "type": "Patrol",
+    "file": "emergency_police-suv.glb",
+    "sha256": "1c7a3776f966249118c52f63270681bc312633565cc7e545b102256aa7bfa389",
+    "credit": "\"Police SUV\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-models.pages.dev/emergency/police-suv.glb",
+    "page": "https://vinish.dev/free-3d-models/emergency-vehicles#police-suv",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 168810,
+    "distant": 67217
+  },
+  {
+    "type": "Grand",
+    "file": "premium-vehicles_luxury-suv.glb",
+    "sha256": "63835a530d919ccc93b93c9f32143fc2f25506186eb8026f4fdf4dfaae8b51b4",
+    "credit": "\"Luxury Seven-Seat SUV\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-vehicles/luxury-suv.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-vehicles#luxury-suv",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 182789,
+    "distant": 78728
+  },
+  {
+    "type": "Crew",
+    "file": "premium-vehicles_luxury-crew-cab-pickup.glb",
+    "sha256": "6accc8e4664bdad494ea92b3c94d2edbccd04d6e2d063e0ff9bf65913e812777",
+    "credit": "\"Luxury Crew-Cab Pickup\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-vehicles/luxury-crew-cab-pickup.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-vehicles#luxury-crew-cab-pickup",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 169891,
+    "distant": 73008
+  },
+  {
+    "type": "Cargo",
+    "file": "premium-work-vehicles_ambulance-van.glb",
+    "sha256": "10e604955e5adabfb1cba6770a34fa77c555b141e838946b71186d4f943ae442",
+    "credit": "\"Ambulance Van\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-work-vehicles/ambulance-van.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-work-vehicles#ambulance-van",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 126215,
+    "distant": 65113
+  },
+  {
+    "type": "BoxTruck",
+    "file": "premium-work-vehicles_box-delivery-truck.glb",
+    "sha256": "5fcda1894c2c8af0d99a4aef90f334a6578f48e2deddd3795ec95c1d65a48f47",
+    "credit": "\"Box Delivery Truck\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-work-vehicles/box-delivery-truck.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-work-vehicles#box-delivery-truck",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 100463,
+    "distant": 39924
+  },
+  {
+    "type": "Transit",
+    "file": "premium-buses_electric-city-bus.glb",
+    "sha256": "c017fc219578303a484e58cdbdd3f1171e55b5e377d1d0a6e33ad033193541a6",
+    "credit": "\"Electric City Bus\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-buses/electric-city-bus.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-buses#electric-city-bus",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 236365,
+    "distant": 83061
+  },
+  {
+    "type": "Medic",
+    "file": "emergency_ambulance.glb",
+    "sha256": "c9dade969cc365040d5f1482a8ff99046663ecdee270f3260538c4e767822380",
+    "credit": "\"Ambulance\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-models.pages.dev/emergency/ambulance.glb",
+    "page": "https://vinish.dev/free-3d-models/emergency-vehicles#ambulance",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 112563,
+    "distant": 39778
+  },
+  {
+    "type": "Engine",
+    "file": "emergency_fire-engine.glb",
+    "sha256": "ea8adb496648b25d2966331514444bf41e6dbaeebbaa582eee791fe6d63aed99",
+    "credit": "\"Fire Engine\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-models.pages.dev/emergency/fire-engine.glb",
+    "page": "https://vinish.dev/free-3d-models/emergency-vehicles#fire-engine",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 153578,
+    "distant": 61123
+  },
+  {
+    "type": "Hybrid",
+    "file": "realistic-cars_hot-hatchback.glb",
+    "sha256": "fab901c9018e8c95d7157cb88427a458e865028d5547f00065310147cc5366ab",
+    "credit": "\"Hot Hatchback\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://models.vinish.dev/realistic-cars/hot-hatchback.glb",
+    "page": "https://vinish.dev/free-3d-models/realistic-cars#hot-hatchback",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 142850,
+    "distant": 62054
+  },
+  {
+    "type": "Luxe",
+    "file": "premium-vehicles_flagship-luxury-saloon.glb",
+    "sha256": "b26332322d32b570dee152165ac3c25f293bd4a8d4c72fedd4c71b35bffef9ec",
+    "credit": "\"Flagship Luxury Saloon\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "url": "https://vinish-characters.pages.dev/premium-vehicles/flagship-luxury-saloon.glb",
+    "page": "https://vinish.dev/free-3d-models/premium-vehicles#flagship-luxury-saloon",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "triangles": 176067,
+    "distant": 68943
+  }
+]

@@ -16,8 +16,10 @@
 #include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerInput.h"
 #include "GameFramework/PlayerStart.h"
 #include "InputCoreTypes.h"
+#include "InputKeyEventArgs.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "ProceduralMeshComponent.h"
@@ -39,6 +41,22 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/TextureCube.h"
 #include "Engine/Texture2D.h"
+#include "Components/AudioComponent.h"
+#include "Sound/SoundWaveProcedural.h"
+#include "Sound/SoundAttenuation.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "HAL/PlatformMemory.h"
+#include "HAL/PlatformTime.h"
+#include "RHI.h"
+#include "EngineGlobals.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "DynamicRHI.h"
+#include "RenderTimer.h"
+#include "ImageUtils.h"
+#endif
+#include "Engine/Engine.h"
+#include "Misc/ScopeExit.h"
+#include "Async/Async.h"
 
 IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, KestrelBay, "KestrelBay");
 
@@ -59,6 +77,52 @@ static bool HoverDisplay(APlayerController* PC){
 static bool InFullscreen(UWorld* World){
     const auto* Client=World->GetGameViewport();
     return Client&&Client->IsFullScreenViewport();
+}
+
+// Sample the sticks once per frame so the map and the world use the same
+// directions. Raw axes avoid adding Unreal's per-axis dead zones to our circle.
+struct FXboxInput {
+    FVector2D Move,Look;
+    double LT,RT,Steering;
+    bool A,B,X,Y,LB,RB,LS,RS,Up,Down,Left,Right,Menu,View;
+
+    explicit FXboxInput(APlayerController* PC){
+        auto Axis=[PC](FKey K){return PC->PlayerInput?double(PC->PlayerInput->GetRawKeyValue(K)):0.;};
+        auto Scale=[](double V,double Dead){return FMath::Clamp((V-Dead)/(1.-Dead),0.,1.);};
+        auto Stick=[&](FVector2D V,double Dead){
+            const double Radius=V.Size();
+            return Radius>Dead?V*(Scale(Radius,Dead)/Radius):FVector2D::ZeroVector;
+        };
+        const double XAxis=Axis(EKeys::Gamepad_LeftX);
+        Move=Stick({XAxis,Axis(EKeys::Gamepad_LeftY)},.18);
+        Steering=FMath::Sign(XAxis)*Scale(FMath::Abs(XAxis),.16);
+        // FSceneViewport negates RightY on the way into PlayerInput. Positive
+        // camera pitch looks up, so restore the stick's physical direction.
+        Look=Stick({Axis(EKeys::Gamepad_RightX),-Axis(EKeys::Gamepad_RightY)},.18);
+        Look*=.42+.58*Look.Size();
+        LT=Scale(Axis(EKeys::Gamepad_LeftTriggerAxis),.05);
+        RT=Scale(Axis(EKeys::Gamepad_RightTriggerAxis),.05);
+        auto Press=[PC](FKey K){return PC->WasInputKeyJustPressed(K);};
+        A=Press(EKeys::Gamepad_FaceButton_Bottom); B=Press(EKeys::Gamepad_FaceButton_Right);
+        X=Press(EKeys::Gamepad_FaceButton_Left); Y=Press(EKeys::Gamepad_FaceButton_Top);
+        LB=Press(EKeys::Gamepad_LeftShoulder); RB=Press(EKeys::Gamepad_RightShoulder);
+        LS=Press(EKeys::Gamepad_LeftThumbstick); RS=Press(EKeys::Gamepad_RightThumbstick);
+        Up=Press(EKeys::Gamepad_DPad_Up); Down=Press(EKeys::Gamepad_DPad_Down);
+        Left=Press(EKeys::Gamepad_DPad_Left); Right=Press(EKeys::Gamepad_DPad_Right);
+        Menu=Press(EKeys::Gamepad_Special_Right); View=Press(EKeys::Gamepad_Special_Left);
+    }
+    bool Active() const {
+        return A||B||X||Y||LB||RB||LS||RS||Up||Down||Left||Right||Menu||View||
+            LT>0.||RT>0.||!Move.IsZero()||!Look.IsZero()||Steering!=0.;
+    }
+};
+
+static void MenuCursor(APlayerController* PC,bool Show){
+    if(PC->bShowMouseCursor==Show)return;
+    PC->bShowMouseCursor=Show;
+    if(Show)PC->SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false)
+        .SetLockMouseToViewportBehavior(EMouseLockMode::LockOnCapture));
+    else PC->SetInputMode(FInputModeGameOnly());
 }
 
 FVector Convert(const FVector& V){return {-V.Z,V.X,V.Y};}
@@ -269,27 +333,13 @@ struct FMidtownGeometry {
     // Preserve indexed geometry and flatten the Godot multimesh transforms into
     // batches. Keep wet ground separate from facades even in a mixed survey tile.
     bool Read(ABayMode* City,USceneComponent* Root,int32 Count){
-        FBatch Glass,CabShell;
+        FBatch Glass;
         TArray<FBatch> Batch;
         Batch.SetNum(10+City->StreetActors.Num());
         TArray<USceneComponent*> Parents={Root,Root,Root,Root,City->Body,City->Wheels[0],City->Wheels[1],City->Wheels[2],City->Wheels[3],Root};
         for(auto& Node:City->StreetActors)Parents.Add(Node.Get());
         auto Flush=[&](int32 K){
             if(K>=21){if(!Batch[K].Indices.Num())return; Tailor(Batch[K],K-21);Batch[K].Bind(Parents[K],City->Joints[K-21],City->Facade,(K-21)%5==0);return;}
-            // Preserve the original cab's route, but assemble the high detail
-            // sedan in its local frame with independent yellow fleet paint.
-            if(K>=4&&K<=8){
-                const auto& S=Batch[K];
-                const int32 Offset=CabShell.Points.Num();
-                const FVector Pivot=K==4?FVector(0,0,55):Mounts[K-5]+FVector(0,0,34.5);
-                for(int32 I=0;I<S.Points.Num();I++){
-                    FColor C=S.Colors[I];
-                    if(K==4&&C==FColor(5,29,48,32))C=FColor(249,127,4,32);
-                    if(K==4&&(C.A==10||C.A==19))C.A=0;
-                    CabShell.Add(S.Points[I]+Pivot,S.Normals[I],C);
-                }
-                for(int32 Id:S.Indices)CabShell.Indices.Add(Id+Offset);
-            }
             Batch[K].Install(Parents[K],K==1?City->Surface.Get():City->Facade.Get(),K<=1,K==1);
         };
         for(int32 G=0;G<Count;G++){
@@ -383,12 +433,6 @@ struct FMidtownGeometry {
         }
         for(int32 K=5;K<=8;K++)Photon(Batch[K],K%2?-1.:1.);
         for(int32 K=0;K<Batch.Num();K++)Flush(K);
-        UE_LOG(LogTemp,Display,TEXT("Fifth Avenue taxi: %d body and wheel triangles"),CabShell.Indices.Num()/3);
-        CabShell.Install(City->StreetActors[0],City->Facade,false);
-        FBatch CabGlass=Glass;
-        if(auto* CabPanes=CabGlass.Install(City->StreetActors[0],City->PanoramicGlass,false)){
-            CabPanes->SetRelativeLocation({0,0,55});CabPanes->SetCastShadow(false);
-        }
         const int32 PaneTris=Glass.Indices.Num()/3;
         if(auto* Windows=Glass.Install(City->Body,City->PanoramicGlass,false)){
             Windows->SetCastShadow(false);
@@ -422,6 +466,13 @@ USpotLightComponent* Beam(USceneComponent* Anchor,FVector At,bool Head){
 }
 }
 using namespace Midtown;
+#include "MotorTypes.inl"
+#include "Coachwork.inl"
+#include "Exterior.inl"
+#include "Interiors.inl"
+#include "DriveTrain.inl"
+#include "VehicleAudio.inl"
+#include "FleetModel.inl"
 #include "CityAtlas.inl"
 
 ABayMode::ABayMode(){
@@ -507,11 +558,12 @@ void ABayMode::InitGame(const FString& MapName,const FString& Options,FString& E
         Ceiling->SetLightColor(FLinearColor(1,.67f,.45f));
         Ceiling->RegisterComponent();
     }
-    Car=W->SpawnActor<AActor>();
+    if(!Motor::Prepare(*this)){Error=TEXT("Vehicle Blueprint or matching geometry missing");return;}
+    Car=W->SpawnActor<AMidtownVehicle>(VehicleClasses[0]);
     Body=NewObject<UBoxComponent>(Car);
     Car->SetRootComponent(Body);
     Body->SetMobility(EComponentMobility::Movable);
-    Body->InitBoxExtent(FVector(236,104,39));
+    Body->InitBoxExtent(FVector(234,92.5,39));
     Body->SetCollisionProfileName(TEXT("PhysicsActor"));
     Body->SetCollisionObjectType(ECC_Vehicle);
     Body->SetCollisionResponseToChannel(ECC_WorldStatic,ECR_Block);
@@ -552,13 +604,6 @@ void ABayMode::InitGame(const FString& MapName,const FString& Options,FString& E
         Tails.Add(Tail);
     }
     if(!Reader.Read(this,Root,Count)){Error=TEXT("Failed to load Midtown geometry");return;}
-    NY::FGeo RoofLight;
-    RoofLight.Box({-40,0,142},{16,0,0},{0,40,0},{0,0,2},FColor(8,10,15,233));
-    RoofLight.Box({-40,0,151},{12,0,0},{0,36,0},{0,0,8},FColor(239,144,25,0));
-    for(double Face:{-1.,1.})for(int32 I=0;I<8;I++){
-        RoofLight.Box({-40+Face*12.3,I*8.-28.,I%2?154.:148.},{.4,0,0},{0,4,0},{0,0,3},FColor(3,3,4));
-    }
-    RoofLight.Install(StreetActors[0],Facade,false);
     DressStreets(this,Root);
     ActiveCell=FIntPoint(MAX_int32,MAX_int32);RefreshBarriers(Parking);
     Atlas=MakeShared<FCityAtlas>();
@@ -567,7 +612,7 @@ void ABayMode::InitGame(const FString& MapName,const FString& Options,FString& E
     for(auto* Mesh:Baked)if(Mesh->GetAttachParent()==Root)Atlas->CoreMeshes.Add(Mesh);
     if(!Atlas->Load(this,Root)){Error=TEXT("Incomplete NYC city geometry");return;}
     DebugImpacts=FParse::Param(FCommandLine::Get(),TEXT("CrashCheck"));
-    Atlas->CreateFleet();
+    if(!Atlas->CreateFleet()){Error=TEXT("Missing fleet materials or vehicle mesh data");return;}
     Atlas->Stream(FifthSpawn,FVector(-1,0,0),0,true);
     W->SpawnActor<APlayerStart>(FifthSpawn,FRotator(0,-137,0));
     Sun=W->SpawnActor<ADirectionalLight>();
@@ -673,7 +718,7 @@ void ABayWalker::GuardWalls(){
     const FVector Delta=Current-LastCarPosition;
     if(Delta.SizeSquared()>1.){
         FHitResult Hit;
-        const FCollisionShape Hull=FCollisionShape::MakeBox(FVector(235,103,38));
+        const FCollisionShape Hull=FCollisionShape::MakeBox(B->GetScaledBoxExtent()-FVector(1.));
         if(GetWorld()->SweepSingleByChannel(Hit,LastCarPosition,Current,LastCarRotation,ECC_GameTraceChannel1,Hull)
             &&(Delta|Hit.Normal)<-.02){
             const FVector Target=Hit.bStartPenetrating?LastCarPosition:Hit.Location;
@@ -754,7 +799,7 @@ void ABayMode::Traffic(FVector Player,float Dt){
         if(P.Cooldown<=0&&Body->IsSimulatingPhysics()&&Velocity.Size2D()>190.&&FMath::Abs(CarNow.Z)<175.){
             const FVector Here=P.Position+P.SideStep;
             const FVector Delta=Here-FMath::ClosestPointOnSegment(Here,Prev,CarNow);
-            if(FMath::Abs(Delta|Axis)<268.&&FMath::Abs(Delta|Car->GetActorRightVector())<134.){
+            if(FMath::Abs(Delta|Axis)<Body->GetScaledBoxExtent().X+32.&&FMath::Abs(Delta|Car->GetActorRightVector())<Body->GetScaledBoxExtent().Y+30.){
                 const FVector Right=Car->GetActorRightVector();
                 P.FallDir=Velocity.GetSafeNormal2D();P.Impact=Here;
                 P.Stand=Here+P.FallDir*119.+Right*((Delta|Right)>0.?159.:-159.);
@@ -818,6 +863,7 @@ void ABayMode::Traffic(FVector Player,float Dt){
         }
         Occupied|=P.Position.X>=4500&&P.Position.X<=5550&&P.Position.Y>=6800&&P.Position.Y<=7600;
     }
+    if(!Atlas->CabUnit||Atlas->CabUnit->Owned)return;
     auto Position=[this](double D){
         const double F=D/CabLength*1024.;
         const int32 I=FMath::FloorToInt(F);
@@ -838,11 +884,20 @@ void ABayMode::Traffic(FVector Player,float Dt){
     Target=FMath::Min(Target,FMath::Sqrt(560.*(Limit-CabAt)));
     if(Ahead>0.&&Ahead<1200&&FMath::Abs(Delta.Z)<260&&FMath::Abs(Delta|Cab->GetRightVector())<196.)
         Target=FMath::Min(Target,FMath::Max(0.,(Ahead-470.)*.85));
+    auto& Taxi=*Atlas->CabUnit;
+    if(Taxi.Live){
+        Atlas->Observe(Taxi,Cab->GetForwardVector(),Dt,Target,false);
+        Taxi.ServiceDelay-=Dt;
+        if(!Taxi.ServiceStop&&Taxi.ServiceDelay<=0&&Limit-CabAt>1700.)Taxi.ServiceStop=true;
+        if(Taxi.ServiceStop)Atlas->TrafficService(Taxi,Dt,Target,0.,0);
+        if(Taxi.Request>0.)Target=0.;
+    }
     CabSpeed=FMath::FInterpConstantTo(CabSpeed,Target,double(Dt),Target>CabSpeed?240.:510.);
+    if(Taxi.Live)CabSpeed=FMath::Min(CabSpeed,FMath::Max(0.,Taxi.Speed)+74.);
     CabAt=FMath::Fmod(FMath::Min(Limit,CabAt+CabSpeed*Dt),CabLength);
     const FVector At=Position(CabAt);
     const FVector Dir=(Position(CabAt+80.)-At).GetSafeNormal2D();
-    if(!Atlas->CabHull->IsSimulatingPhysics())Atlas->Deploy(Atlas->CabHull,At+FVector(0,0,54),Dir.Rotation(),CabSpeed);
+    if(!Atlas->CabHull->IsSimulatingPhysics())Atlas->Deploy(Atlas->CabHull,At,Dir.Rotation(),CabSpeed);
     else Atlas->FollowRoute(Atlas->CabHull,At,Dir,CabSpeed,Dt);
 }
 
@@ -946,60 +1001,7 @@ void ABayWalker::UpdateRain(float Dt){
 }
 
 
-void ABayWalker::ResetAt(bool Race){
-    auto* B=City->Body.Get();
-    City->Atlas->Repair(B);
-    City->Atlas->LensTime=0.f;
-    if(B->IsSimulatingPhysics())B->SetSimulatePhysics(false);
-    City->Car->SetActorLocationAndRotation(Parking,FRotator(0,180,0),false,nullptr,ETeleportType::TeleportPhysics);
-    for(int32 I=0;I<4;I++)
-        City->Wheels[I]->SetRelativeLocationAndRotation(Mounts[I]-FVector(0,0,20.5),FRotator::ZeroRotator);
-    CarLights(false);
-    Driving=Free=MapOpen=false;Room=0;View=0;Speed=Spin=Steer=0;
-    Step=Race?0:-1;Clock=0;
-    SetActorLocation(FifthSpawn,false,nullptr,ETeleportType::TeleportPhysics);
-    SetActorEnableCollision(true);
-    GetCharacterMovement()->StopMovementImmediately();
-    GetCharacterMovement()->SetMovementMode(MOVE_Walking);
-    if(Controller)Controller->SetControlRotation(FRotator(2,-137,0));
-    if(Race)EnterCar();
-}
-void ABayWalker::EnterCar(){
-    CameraReset=true;Driving=true;Orbit=0;Pitch=-12;
-    GetCharacterMovement()->DisableMovement();
-    SetActorEnableCollision(false);
-    LastCarPosition=City->Body->GetComponentLocation();
-    LastCarRotation=City->Body->GetComponentQuat();
-    City->RefreshBarriers(LastCarPosition);
-    City->Body->SetSimulatePhysics(true);
-    City->Body->SetPhysicsLinearVelocity(FVector::ZeroVector);
-    City->Body->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
-    City->Body->WakeAllRigidBodies();
-}
-void ABayWalker::LeaveCar(){
-    auto* B=City->Body.Get();
-    GuardWalls();
-    if(B->GetPhysicsLinearVelocity().Size()>175)return;
-    for(double Side:{-1.,1.}){
-        FVector P=B->GetComponentLocation()+B->GetRightVector()*Side*177.+FVector(0,0,60);
-        if(GetWorld()->OverlapBlockingTestByChannel(P,FQuat::Identity,ECC_Pawn,FCollisionShape::MakeCapsule(43,97)))continue;
-        B->SetSimulatePhysics(false);
-        SetActorLocation(P);
-        SetActorEnableCollision(true);
-        GetCharacterMovement()->SetMovementMode(MOVE_Walking);
-        Controller->SetControlRotation(FRotator(-8,B->GetComponentRotation().Yaw-Side*90.,0));
-        Driving=false;CarLights(false);Speed=0;return;
-    }
-}
-
-void ABayWalker::CarLights(bool Brake){
-    Braking=Brake;
-    for(auto& L:City->Headlights)L->SetVisibility(Lights);
-    for(auto& L:City->Tails)L->SetIntensity(Brake?8.f:Lights?1.7f:0.f);
-    City->Facade->SetScalarParameterValue(TEXT("Headlights"),Lights?1.f:0.f);
-    City->Facade->SetScalarParameterValue(TEXT("Braking"),Brake?1.f:0.f);
-}
-
+#include "VehicleAccess.inl"
 void ABayWalker::Visit(){
     if(Room){
         SetActorLocation(ReturnPoint);
@@ -1022,18 +1024,16 @@ void ABayWalker::Visit(){
 
 // Four independent ground contacts feed forces into a single Chaos rigid body.
 // Distances, velocity and acceleration here use Unreal centimetres and seconds.
-void ABayWalker::Drive(float Dt,int Gas,int Turn,bool Brake){
+void ABayWalker::Drive(float Dt,double Gas,double Turn,bool Brake){
     auto* Body=City->Body.Get();
     GuardWalls();
-    const FVector Up=Body->GetUpVector();
-    const FVector Forward=Body->GetForwardVector();
     const FVector Origin=Body->GetComponentLocation();
     // Keep a fast body from driving into a wall between physics ticks.
     // Only absorb the approaching component, preserving glancing motion.
     FVector Velocity=Body->GetPhysicsLinearVelocity();
     FHitResult Approach;
     if(GetWorld()->SweepSingleByChannel(Approach,Origin,Origin+Velocity*Dt,Body->GetComponentQuat(),
-        ECC_GameTraceChannel1,FCollisionShape::MakeBox(FVector(237,105,39)))){
+        ECC_GameTraceChannel1,FCollisionShape::MakeBox(Body->GetScaledBoxExtent()+FVector(1.)))){
         const double Closing=-(Velocity|Approach.Normal);
         if(Closing>0.){
             City->Atlas->Strike(Body,Approach.ImpactPoint,Approach.ImpactNormal,Closing);
@@ -1041,40 +1041,11 @@ void ABayWalker::Drive(float Dt,int Gas,int Turn,bool Brake){
             Body->SetPhysicsLinearVelocity(Velocity);
         }
     }
-    Speed=Velocity|Forward;
-    if(Speed>TopSpeed)Body->SetPhysicsLinearVelocity(Velocity-Forward*(Speed-TopSpeed));
-    const double Ratio=FMath::Min(1.,FMath::Abs(Speed)/TopSpeed);
-    const double TargetHeight=Height==1?64.:Height==2?48.:56.-6.*Ratio;
-    Steer=FMath::FInterpTo(Steer,Turn*34./(1.+5.*Ratio),double(Dt),7.7);
-    Spin=FMath::Fmod(Spin-FMath::RadiansToDegrees(Speed*Dt/34.5),360.);
-    const bool Stopping=Brake||Gas*Speed<-60.;
-    if(Braking!=Stopping)CarLights(Stopping);
-    double Accel=Stopping?FMath::Clamp(-Speed*9.,-1450.,1450.):Gas?Gas*(805.-460.*Ratio*Ratio):FMath::Clamp(-Speed*2.,-170.,170.);
-    if((Speed>=TopSpeed&&Accel>0)||(Speed< -1270.&&Accel<0))Accel=0.;
-    FCollisionQueryParams Params;
-    Params.AddIgnoredActor(City->Car);
-    Params.AddIgnoredActor(this);
-    Contacts=0;
-    for(int32 I=0;I<4;I++){
-        const double Yaw=I<2?Steer:0.;
-        const FVector Axle=Body->GetComponentTransform().TransformPosition(Mounts[I]);
-        FHitResult Hit;
-        double Radius=73.;
-        if(GetWorld()->LineTraceSingleByChannel(Hit,Axle+Up*18.,Axle-Up*78.,ECC_Visibility,Params)&&Hit.Normal.Z>.48){
-            ++Contacts;
-            Radius=Hit.Distance-18.;
-            const FVector Road=Hit.Normal;
-            const FVector Along=FVector::VectorPlaneProject(Forward.RotateAngleAxis(Yaw,Up),Road).GetSafeNormal();
-            const FVector Across=FVector::CrossProduct(Road,Along);
-            const FVector V=Body->GetPhysicsLinearVelocityAtPoint(Axle);
-            const double Spring=FMath::Clamp(980.+(TargetHeight-Radius)*205.-(V|Road)*22.,0.,4650.);
-            const double Grip=Spring*(City->Raining?.93:1.19);
-            const double Lateral=FMath::Clamp(-(V|Across)*(Brake&&I>=2?1.45:9.5),-Grip,Grip);
-            const FVector DriveForce=Along*FMath::Clamp(Accel,-Grip*1.32,Grip*1.32)+Across*Lateral;
-            Body->AddForceAtLocation((Road*Spring+DriveForce)*(Body->GetMass()*.25),Axle-Up*23.);
-        }
-        City->Wheels[I]->SetRelativeLocationAndRotation(Mounts[I]+FVector(0,0,34.5-FMath::Clamp(Radius,37.,74.)),FRotator(Spin,Yaw,0));
-    }
+    auto& R=*City->Atlas->Current;
+    R.Height=Height;
+    Contacts=Motor::WheelForces(R,*City,this,Gas,Turn,Brake,Dt);
+    Speed=R.Speed;Steer=R.Steer;
+    if(Braking!=R.Brake)CarLights(R.Brake);
     SetActorLocation(Origin+FVector(0,0,90));
     Controller->SetControlRotation(FRotator(0,Body->GetComponentRotation().Yaw,0));
     if(Step>=0&&Step<5){
@@ -1083,16 +1054,114 @@ void ABayWalker::Drive(float Dt,int Gas,int Turn,bool Brake){
     }
 }
 
+#if WITH_DEV_AUTOMATION_TESTS
+// -MidtownPadCheck sends a short sequence through Unreal's input queue. Each
+// event is processed on the next frame, so check its effect two frames later.
+static void CheckXboxInput(ABayWalker& P,UPlayerInput& Input){
+    const int32 Frame=++P.TestStep;
+    auto Send=[&](FKey Key,float Value){
+        Input.InputKey(FInputKeyEventArgs::CreateSimulated(Key,Key.IsAnalog()?IE_Axis:
+            (Value>0?IE_Pressed:IE_Released),Value,1));
+    };
+    auto Tap=[&](int32 At,FKey Key){
+        if(Frame==At||Frame==At+1)Send(Key,Frame==At?1.f:0.f);
+    };
+    auto Check=[](bool Pass,const TCHAR* Name){
+        UE_LOG(LogTemp,Display,TEXT("Xbox check %s: %s"),Name,Pass?TEXT("PASS"):TEXT("FAIL"));
+    };
+    Tap(5,EKeys::Gamepad_Special_Right);
+    if(Frame==7)Check(P.Help&&P.UsingGamepad,TEXT("controls"));
+    Tap(8,EKeys::Gamepad_FaceButton_Right);
+    if(Frame==10)Check(!P.Help&&!P.Free,TEXT("resume"));
+    Tap(11,EKeys::Gamepad_Special_Left);
+    if(Frame==13)Check(P.MapOpen,TEXT("map"));
+    if(Frame>=13&&Frame<=16){
+        Send(EKeys::Gamepad_LeftX,Frame<16?.7f:0.f);
+        Send(EKeys::Gamepad_RightTriggerAxis,Frame<16?.5f:0.f);
+    }
+    auto& Atlas=*P.City->Atlas;
+    static double PeakLift=0.;
+    static int32 MaxTraffic=0;
+    if(Frame==1){PeakLift=0.;MaxTraffic=0;}
+    int32 Active=0;
+    for(auto& Pair:Atlas.ChassisStates){
+        auto* Hull=Pair.Value.Hull;
+        if(Hull==P.City->Body||!Hull->IsSimulatingPhysics())continue;
+        ++Active;
+        PeakLift=FMath::Max(PeakLift,FMath::Abs(Hull->GetComponentLocation().Z-Pair.Value.Unit->Data->Rest));
+    }
+    MaxTraffic=FMath::Max(MaxTraffic,Active);
+    if(Frame==18)Check(Atlas.Focus.Y>P.GetActorLocation().Y&&Atlas.Span<192000.,TEXT("pan and zoom"));
+    Tap(18,EKeys::Gamepad_FaceButton_Bottom);
+    if(Frame==20)Check(Atlas.Goal>=0,TEXT("GPS pin"));
+    Tap(20,EKeys::Gamepad_FaceButton_Left);
+    Tap(22,EKeys::Gamepad_FaceButton_Right);
+    if(Frame==24)Check(!P.MapOpen&&!P.Free&&Atlas.Goal<0,TEXT("clear and return"));
+    Tap(25,EKeys::Gamepad_FaceButton_Top);
+    if(Frame==27)Check(P.Driving,TEXT("enter car"));
+    if(Frame>=28&&Frame<=41){
+        Send(EKeys::Gamepad_LeftX,Frame<41?.5f:0.f);
+        Send(EKeys::Gamepad_RightTriggerAxis,Frame<41?.65f:0.f);
+        // PlayerInput is downstream of the viewport's RightY sign flip.
+        Send(EKeys::Gamepad_RightY,Frame<41?-.55f:0.f);
+        Send(EKeys::Gamepad_RightX,Frame<41?.55f:0.f);
+    }
+    if(Frame==41){
+        Check(P.Speed>0.&&P.Steer>0.&&P.Steer<17.,TEXT("throttle and analog steer"));
+        Check(P.Pitch>P.RestPitch&&P.Orbit>0.,TEXT("stick up and right"));
+    }
+    Tap(42,EKeys::Gamepad_FaceButton_Bottom);
+    if(Frame==44)Check(P.Braking,TEXT("handbrake"));
+    if(Frame==84)Check(P.Orbit==0.&&P.Pitch==P.RestPitch,TEXT("automatic camera return"));
+    if(Frame>=85&&Frame<=93){
+        Send(EKeys::Gamepad_RightY,Frame<93?.55f:0.f);
+        Send(EKeys::Gamepad_RightX,Frame<93?-.55f:0.f);
+    }
+    if(Frame==93)Check(P.Pitch<P.RestPitch&&P.Orbit<0.,TEXT("stick down and left"));
+    Tap(96,EKeys::One);
+    if(Frame==98){
+        Check(!P.Driving&&!P.UsingGamepad,TEXT("keyboard reset"));
+        Check(MaxTraffic>0&&PeakLift<2.,TEXT("traffic height"));
+        UE_LOG(LogTemp,Display,TEXT("Xbox check traffic: %d cars, peak height error %.3f cm"),MaxTraffic,PeakLift);
+    }
+}
+#endif
+
 void ABayWalker::Tick(float Dt){
     Super::Tick(Dt);
     auto* PC=Cast<APlayerController>(Controller);
     if(!PC||!City||!City->Ready)return;
     if(Testing)TestFrame();
+#if WITH_DEV_AUTOMATION_TESTS
+    static const bool FleetReview=FParse::Param(FCommandLine::Get(),TEXT("FleetCheck"));
+    if(FleetReview&&City->Atlas->FleetCheck(this,Dt))return;
+    static const bool PadCheck=FParse::Param(FCommandLine::Get(),TEXT("MidtownPadCheck"));
+    if(PadCheck&&!Testing&&TestStep<98&&PC->PlayerInput)CheckXboxInput(*this,*PC->PlayerInput);
+#endif
+    const FXboxInput Pad(PC);
+    auto Press=[PC](FKey K){return PC->WasInputKeyJustPressed(K);};
+    auto Held=[PC](FKey K){return PC->IsInputKeyDown(K);};
+    float DX=0,DY=0;
+    PC->GetInputMouseDelta(DX,DY);
+    if(Pad.Active())UsingGamepad=true;
+    else if(Press(EKeys::AnyKey)||DX!=0||DY!=0)UsingGamepad=false;
+    const double FrameTime=Dt/FMath::Max(.1f,UGameplayStatics::GetGlobalTimeDilation(this));
     auto& NYC=*City->Atlas;
+    ON_SCOPE_EXIT{NYC.UpdateFleet(this,Dt);};
     NYC.UpdateCrashes(Dt);
     NYC.UpdateEffects(GetActorLocation(),Dt);
-    NYC.MapInput(this,PC,Dt);
-    if(MapOpen){
+    const bool WasMap=MapOpen;
+    if(!Transferring())NYC.MapInput(this,PC,Pad,FrameTime);
+    if(Pad.LT==0.&&Pad.RT==0.)WaitForPedals=false;
+    else if(MapOpen||WasMap||Help)WaitForPedals=true;
+    // Closing the map consumes the button (B must not also enable flight,
+    // and travelling with Y must not immediately eject the driver).
+    if(MapOpen||WasMap){
+        MenuCursor(PC,MapOpen&&!UsingGamepad);
+        if(RampActive||RampBlend>0.){
+            SetSpeedRamp(false);RampBlend=0.;
+            UGameplayStatics::SetGlobalTimeDilation(this,PreviousDilation);
+        }
         if(Driving){Drive(Dt,0,0,true);UpdateChase(Dt);}
         City->UpdateRoad(Dt,GetActorLocation(),Driving,false);
         if(RainMesh)RainMesh->SetVisibility(false);
@@ -1103,50 +1172,94 @@ void ABayWalker::Tick(float Dt){
     NYC.Cars(GetActorLocation(),Facing,Dt);
     NYC.Guide(GetActorLocation(),Dt);
     City->Traffic(GetActorLocation(),Dt);
-    auto Press=[PC](FKey K){return PC->WasInputKeyJustPressed(K);};
-    auto Held=[PC](FKey K){return PC->IsInputKeyDown(K);};
-    if(Press(EKeys::One)||Press(EKeys::Two)||(!Free&&GetActorLocation().Z< -400)){
-        ResetAt(Press(EKeys::Two));return;
+    const bool Circuit=Press(EKeys::Two)||(Help&&Pad.Y);
+    if(Press(EKeys::One)||Circuit||(Help&&Pad.X)||(!Free&&GetActorLocation().Z< -400)){
+        Help=false;MenuCursor(PC,false);
+        ResetAt(Circuit);return;
+    }
+    if(Transferring()){
+        Transition(Dt);
+        City->UpdateRoad(Dt,GetActorLocation(),Driving,!Room);
+        if(RainMesh)RainMesh->SetVisibility(City->Raining);
+        UpdateRain(Dt);return;
     }
     const bool WasHelp=Help;
-    if(Press(EKeys::H)||(Help&&Press(EKeys::Escape))){
-        Help=!Help;
-        PC->bShowMouseCursor=Help;
-        if(Help)PC->SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false)
-            .SetLockMouseToViewportBehavior(EMouseLockMode::LockOnCapture));
-        else PC->SetInputMode(FInputModeGameOnly());
+    if(Press(EKeys::H)||Pad.Menu||(Help&&(Press(EKeys::Escape)||Pad.B)))Help=!Help;
+    if(Help||WasHelp)MenuCursor(PC,Help&&!UsingGamepad);
+    const bool PlayPad=!Help&&!WasHelp&&!Testing;
+    const bool Modifier=PlayPad&&Driving&&Held(EKeys::Gamepad_FaceButton_Left);
+    const bool Primary=PlayPad&&!Modifier;
+    auto& CarRig=*NYC.Current;
+    CarRig.Horn=Driving&&!Help&&(Held(EKeys::V)||(PlayPad&&Held(EKeys::Gamepad_LeftThumbstick)));
+    if(Driving&&!Help&&!WasHelp){
+        if(Pad.X)AccessoryCombo=false;
+        if(Modifier&&(Pad.Left||Pad.Right||Pad.Up||Pad.Down||Pad.A||Pad.B||Pad.RB))AccessoryCombo=true;
+        if(Press(EKeys::B)||(PlayPad&&PC->WasInputKeyJustReleased(EKeys::Gamepad_FaceButton_Left)&&!AccessoryCombo)){
+            CarRig.HighBeam=!CarRig.HighBeam;Lights=CarRig.Lights=true;
+            NYC.Notify(CarRig.HighBeam?TEXT("High beams"):TEXT("Low beams"),1.);
+        }
+        if(Press(EKeys::F)||(Modifier&&Pad.A)){
+            CarRig.AutoWipe=!CarRig.AutoWipe;
+            NYC.Notify(CarRig.AutoWipe?TEXT("Automatic wipers"):TEXT("Wipers off"),1.);
+        }
+        if(Press(EKeys::G)||(Primary&&Pad.B))CarRig.Hazard=!CarRig.Hazard;
+        if(CarRig.Data->Service()&&(Press(EKeys::Tab)||(Modifier&&Pad.RB)))CarRig.Beacons=!CarRig.Beacons;
+        for(int S:{-1,1})if(Press(S<0?EKeys::Z:EKeys::X)||(Modifier&&(S<0?Pad.Left:Pad.Right))){
+            CarRig.Signal=CarRig.Signal==S?0:S;CarRig.SignalTime=6.;CarRig.Hazard=false;
+        }
+        bool Hood=Press(EKeys::U)||(Modifier&&Pad.Up),Boot=Press(EKeys::Y)||(Modifier&&Pad.Down);
+        bool DoorsKey=Press(EKeys::Backslash)||(Modifier&&Pad.B);
+        if((Hood||Boot||DoorsKey)&&FMath::Abs(Speed)>65.)NYC.Notify(TEXT("Stop to open body panels."));
+        else{
+            if(Hood)CarRig.HoodOpen=!CarRig.HoodOpen;
+            if(Boot)CarRig.BootOpen=!CarRig.BootOpen;
+            if(DoorsKey)CarRig.AllDoors=!CarRig.AllDoors;
+        }
     }
     // F11 is handled by Unreal's viewport. Clicks use that same toggle.
-    if(Help&&Press(EKeys::LeftMouseButton)&&HoverDisplay(PC)){
+    if(Help&&(Pad.A||(Press(EKeys::LeftMouseButton)&&HoverDisplay(PC)))){
         if(auto* Client=GetWorld()->GetGameViewport())Client->HandleToggleFullscreenCommand();
     }
-    if(Press(EKeys::K))ShakeEnabled=!ShakeEnabled;
-    if(Press(EKeys::P))City->PlanarEnabled=!City->PlanarEnabled;
+    if(Press(EKeys::K)||(Help&&Pad.LB))ShakeEnabled=!ShakeEnabled;
+    if(Press(EKeys::P)||(Help&&Pad.RB))City->PlanarEnabled=!City->PlanarEnabled;
 
-    if(Press(EKeys::O))AmbientOcclusion=!AmbientOcclusion;
-    if(Press(EKeys::N)){City->Night=!City->Night;City->Atmosphere();}
-    if(Press(EKeys::R)){City->Raining=!City->Raining;City->Atmosphere();}
-    if(Press(EKeys::L)){
+    if(Press(EKeys::O)||(Help&&Pad.Up))AmbientOcclusion=!AmbientOcclusion;
+    if(Press(EKeys::N)||(Primary&&Pad.Left)){City->Night=!City->Night;City->Atmosphere();}
+    if(Press(EKeys::R)||(Primary&&Pad.Right)){City->Raining=!City->Raining;City->Atmosphere();}
+    if(Press(EKeys::L)||(Primary&&Pad.Up)){
         Lights=!Lights;
         CarLights(Braking);
     }
-    if(Press(EKeys::J))Height=(Height+1)%3;
-    if(Press(EKeys::Equals)||Press(EKeys::Add))LookSensitivity=FMath::Min(1.2,LookSensitivity+.04);
-    if(Press(EKeys::Hyphen)||Press(EKeys::Subtract))LookSensitivity=FMath::Max(.04,LookSensitivity-.04);
-    if(Press(EKeys::C)&&Driving){CameraReset=true;View=(View+1)%3;Orbit=0;Pitch=-12;}
-    if(!Free&&!Driving&&Press(EKeys::I))Visit();
-    if(!Room&&!Driving&&Press(EKeys::F)){
+    if(Press(EKeys::J)||(Primary&&Pad.Down)){Height=(Height+1)%3;CarRig.Height=Height;}
+    if(Press(EKeys::Equals)||Press(EKeys::Add)||(Help&&Pad.Right))LookSensitivity=FMath::Min(1.2,LookSensitivity+.04);
+    if(Press(EKeys::Hyphen)||Press(EKeys::Subtract)||(Help&&Pad.Left))LookSensitivity=FMath::Max(.04,LookSensitivity-.04);
+    if(Driving&&(Press(EKeys::C)||(Primary&&Pad.RB))){View=(View+1)%3;CenterView();}
+    if(Driving&&PlayPad&&Pad.RS)CenterView();
+    if(!Free&&!Driving&&(Press(EKeys::I)||(PlayPad&&Pad.X)))Visit();
+    if(!Room&&!Driving&&(Press(EKeys::F)||(PlayPad&&Pad.B))){
         Free=!Free;
         SetActorEnableCollision(!Free);
         GetCharacterMovement()->SetMovementMode(Free?MOVE_Flying:MOVE_Falling);
         GetCharacterMovement()->StopMovementImmediately();
     }
-    if(!Free&&!Room&&Press(EKeys::E)){
-        if(Driving)LeaveCar();
-        else if(FVector::Dist(GetActorLocation(),City->Car->GetActorLocation())<590.)EnterCar();
+    if(!Free&&!Room&&!Help&&(Press(EKeys::E)||(PlayPad&&Pad.Y))){
+        Interact();
+#if WITH_DEV_AUTOMATION_TESTS
+        if(PadCheck&&Transfer==1)Transition(TransferDuration);
+#endif
+    }else if(NYC.RequestCar){
+        auto& Wanted=*NYC.RequestCar;
+        if(!Wanted.Live||Wanted.Request<=0.||Driving||Free||Room||FVector::Dist2D(Wanted.At(),GetActorLocation())>1350.)NYC.RequestCar=nullptr;
+        else if(!Help&&Wanted.Root->GetPhysicsLinearVelocity().Size2D()<24.){
+            int Side=0;
+            if(NYC.Closest(GetActorLocation(),Side)==&Wanted)Interact();
+        }
     }
-    const double FrameTime=Dt/FMath::Max(.1f,UGameplayStatics::GetGlobalTimeDilation(this));
-    const bool Ramp=Driving&&!MapOpen&&(Held(EKeys::T)||(Testing&&TestStep>=153&&TestStep<187));
+    if(Transferring()){
+        SetSpeedRamp(false);RampBlend=0.;UGameplayStatics::SetGlobalTimeDilation(this,PreviousDilation);
+        Transition(Dt);return;
+    }
+    const bool Ramp=Driving&&(Held(EKeys::T)||(PlayPad&&Held(EKeys::Gamepad_LeftShoulder))||(Testing&&TestStep>=153&&TestStep<187));
     if(Ramp!=RampActive)SetSpeedRamp(Ramp);
     if(RampActive||RampBlend>0.){
         RampBlend=FMath::FInterpConstantTo(RampBlend,RampActive?1.:0.,FrameTime,RampActive?3.2:2.35);
@@ -1156,15 +1269,38 @@ void ABayWalker::Tick(float Dt){
     City->UpdateRoad(Dt,GetActorLocation(),Driving,!Room&&!MapOpen);
     if(RainMesh)RainMesh->SetVisibility(City->Raining&&!Room&&!MapOpen);
     if(!Room&&!MapOpen)UpdateRain(Dt);
-    int Gas=int(Held(EKeys::W))-int(Held(EKeys::S));
-    int Turn=int(Held(EKeys::D))-int(Held(EKeys::A));
-    float DX=0,DY=0;
-    if(!Help&&!WasHelp)PC->GetInputMouseDelta(DX,DY);
+    const double Pedals=PlayPad&&!WaitForPedals?Pad.RT-Pad.LT:0.;
+    double Gas=int(Held(EKeys::W))-int(Held(EKeys::S));
+    double Turn=int(Held(EKeys::D))-int(Held(EKeys::A));
+    if(Help||WasHelp)DX=DY=0;
+    const bool MouseLook=DX!=0.f||DY!=0.f;
+    if(PlayPad){
+        if(Gas==0.)Gas=Driving?Pedals:Pad.Move.Y;
+        if(Turn==0.)Turn=Driving?Pad.Steering:Pad.Move.X;
+        // Mouse deltas are already per frame. Stick deflection is a rate.
+        const double LookTime=FMath::Min(FrameTime,.1);
+        DX+=Pad.Look.X*600.*LookTime;
+        DY+=Pad.Look.Y*400.*LookTime;
+    }
     if(Testing){DX=DY=0;Gas=TestStep>=125&&TestStep<231?1:0;Turn=TestStep>=185&&TestStep<200?-1:0;}
     if(Driving){
-        Orbit=FRotator::NormalizeAxis(Orbit+DX*LookSensitivity);
-        Pitch=FMath::Clamp(Pitch+DY*LookSensitivity,-62.,24.);
-        Drive(Dt,Gas,Turn,Held(EKeys::SpaceBar)||(Testing&&TestStep>=231&&TestStep<500));
+        constexpr double ReturnDuration=.45;
+        const bool StickLook=PlayPad&&!Pad.Look.IsZero();
+        if(StickLook||MouseLook){
+            const double Yaw=Orbit+DX*LookSensitivity;
+            Orbit=StickLook?FMath::Clamp(Yaw,-180.,180.):FRotator::NormalizeAxis(Yaw);
+            Pitch=FMath::Clamp(Pitch+DY*LookSensitivity,-62.,24.);
+            StickView={Orbit,Pitch-RestPitch};
+            ReturnTime=StickLook?ReturnDuration:0.;
+        }else if(ReturnTime>0.){
+            // Recenter relative to the moving car, even during slow motion.
+            ReturnTime=FMath::Max(0.,ReturnTime-FrameTime);
+            const double Blend=FMath::SmoothStep(0.,ReturnDuration,ReturnTime);
+            Orbit=StickView.X*Blend;
+            Pitch=RestPitch+StickView.Y*Blend;
+        }
+        Drive(Dt,Gas,Turn,Held(EKeys::SpaceBar)||(Primary&&Held(EKeys::Gamepad_FaceButton_Bottom))||
+            (Help&&UsingGamepad)||(Testing&&TestStep>=231&&TestStep<500));
         UpdateChase(Dt);
         return;
     }
@@ -1174,19 +1310,19 @@ void ABayWalker::Tick(float Dt){
     PC->SetControlRotation(Look);
     const FVector Fwd=FRotator(0,Look.Yaw,0).Vector();
     const FVector Right=FVector::CrossProduct(FVector::UpVector,Fwd);
-    const bool Fast=Held(EKeys::LeftShift);
+    const bool Fast=Held(EKeys::LeftShift)||(PlayPad&&Held(EKeys::Gamepad_LeftShoulder));
     if(Room){
         const FVector Along=Inward[Room-1],Across=FVector::CrossProduct(FVector::UpVector,Along);
-        const FVector D=GetActorLocation()-Doors[Room-1]+(Fwd*Gas+Right*Turn).GetSafeNormal()*Dt*328.;
+        const FVector D=GetActorLocation()-Doors[Room-1]+(Fwd*Gas+Right*Turn).GetClampedToMaxSize(1.)*Dt*328.;
         SetActorLocation(Doors[Room-1]+Along*FMath::Clamp(D|Along,96.,589.)+Across*FMath::Clamp(D|Across,-362.,362.)+FVector(0,0,101));
     }else if(Free){
-        const int Up=int(Held(EKeys::E))-int(Held(EKeys::Q));
-        SetActorLocation(GetActorLocation()+(Look.Vector()*Gas+Right*Turn+FVector(0,0,Up)).GetSafeNormal()*Dt*(Fast?9800.:1630.));
+        const double Up=FMath::Clamp(int(Held(EKeys::E))-int(Held(EKeys::Q))+Pedals,-1.,1.);
+        SetActorLocation(GetActorLocation()+(Look.Vector()*Gas+Right*Turn+FVector(0,0,Up)).GetClampedToMaxSize(1.)*Dt*(Fast?9800.:1630.));
     }else{
         GetCharacterMovement()->MaxWalkSpeed=Fast?930:510;
         AddMovementInput(Fwd,Gas);
         AddMovementInput(Right,Turn);
-        if(Press(EKeys::SpaceBar))Jump();
+        if(Press(EKeys::SpaceBar)||(PlayPad&&Pad.A))Jump();
     }
 }
 
@@ -1201,7 +1337,7 @@ void ABayWalker::EndPlay(const EEndPlayReason::Type Reason){
 
 void ABayWalker::UpdateChase(double Dt){
     const auto* B=City->Body.Get();
-    const FVector Centre=B->GetComponentLocation()+FVector(0,0,69);
+    const FVector Centre=B->GetComponentLocation()+FVector(0,0,City->Atlas->Current->Data->Height*.86-City->Atlas->Current->Data->Rest);
     const double Yaw=B->GetComponentRotation().Yaw;
     if(CameraReset){
         CameraReset=false;
@@ -1209,7 +1345,7 @@ void ABayWalker::UpdateChase(double Dt){
         SpeedBlend=FovKick=ImpactShake=0.;
     }
     CameraTime+=Dt;
-    const double Ratio=FMath::Clamp(FMath::Abs(Speed)/TopSpeed,0.,1.);
+    const double Ratio=FMath::Clamp(FMath::Abs(Speed)/City->Atlas->Current->Data->Top(),0.,1.);
     const double Gain=FMath::Abs(Speed)-FMath::Abs(PrevSpeed);
     const double Kick=FMath::Clamp(Gain/FMath::Max(.001,Dt)/790.,0.,1.);
     if(Gain< -130.)ImpactShake=FMath::Clamp(-Gain/1600.,0.,1.);
@@ -1267,7 +1403,7 @@ void ABayWalker::CalcCamera(float Dt,FMinimalViewInfo& Out){
     PP.bOverride_LumenFinalGatherQuality=true;
     PP.LumenFinalGatherQuality=1.f;
     PP.bOverride_ReflectionMethod=true;
-    PP.ReflectionMethod=EReflectionMethod::ScreenSpace;
+    PP.ReflectionMethod=City&&City->HardwareGI?EReflectionMethod::Lumen:EReflectionMethod::ScreenSpace;
     PP.bOverride_ScreenSpaceReflectionIntensity=PP.bOverride_ScreenSpaceReflectionQuality=true;
     PP.bOverride_ScreenSpaceReflectionMaxRoughness=true;
     PP.ScreenSpaceReflectionIntensity=Testing&&TestStep>=920&&TestStep<1040?0.f:92.f;
@@ -1275,18 +1411,21 @@ void ABayWalker::CalcCamera(float Dt,FMinimalViewInfo& Out){
     PP.ScreenSpaceReflectionMaxRoughness=.72f;
     PP.bOverride_MotionBlurAmount=true;
     PP.MotionBlurAmount=Driving?.15f+SpeedBlend*.19f:.065f;
-    if(Driving){
+    if(Driving||Transfer>0){
         auto* B=City->Body.Get();
-        const FVector Centre=B->GetComponentLocation()+FVector(0,0,69);
+        const auto& D=*City->Atlas->Current->Data;
+        const FVector Centre=B->GetComponentLocation()+FVector(0,0,D.Height*.86-D.Rest);
         const double BaseYaw=View==2||CameraReset?B->GetComponentRotation().Yaw:ChaseYaw;
         Out.Rotation=FRotator(Pitch,BaseYaw+Orbit,0);
-        Out.FOV=(View==2?84.f:82.f)+12.*SpeedBlend+4.6*FovKick-3.5*RampBlend;
+        Out.FOV=(View==2?98.f:82.f)+12.*SpeedBlend+4.6*FovKick-3.5*RampBlend;
         if(View==2){
-            Out.Location=B->GetComponentTransform().TransformPosition(FVector(112,0,61));
-            Out.Rotation.Pitch+=8.;
+            Out.Location=B->GetComponentTransform().TransformPosition(D.Eye());
+            Out.Rotation.Pitch+=B->GetComponentRotation().Pitch;
+            Out.Rotation.Roll=B->GetComponentRotation().Roll*.7;
         }else{
             const FVector Focus=CameraReset?Centre:ChaseFocus;
-            Out.Location=Focus-Out.Rotation.Vector()*((View==0?700.:1010.)+55.*SpeedBlend)+FVector(0,0,View==0?25.:125.);
+            double Extra=FMath::Max(0.,(D.Length-472.)*.57+(D.Height-144.)*.69);
+            Out.Location=Focus-Out.Rotation.Vector()*((View==0?700.:1010.)+Extra+55.*SpeedBlend)+FVector(0,0,View==0?25.:125.);
             FCollisionQueryParams Params;
             Params.AddIgnoredActor(this);
             Params.AddIgnoredActor(City->Car);
@@ -1303,11 +1442,50 @@ void ABayWalker::CalcCamera(float Dt,FMinimalViewInfo& Out){
             Out.Location.Z+=Jitter(15.8f)*Noise*3.;
         }
     }
+    if(Transferring()){
+        auto& R=*City->Atlas->Current;
+        double T=TransferTime/TransferDuration;
+        FVector Door=R.Access(EntrySide);
+        Door.Z+=R.Data->Hip-R.Data->Rest+36.;
+        FVector Observer=Door+R.Side()*(EntrySide?252.:-252.)-R.Fwd()*192.+Motor::Z*117.;
+        FCollisionQueryParams Params;Params.AddIgnoredActor(this);Params.AddIgnoredActor(City->Car);
+        FHitResult Hit;
+        if(GetWorld()->SweepSingleByChannel(Hit,Door,Observer,FQuat::Identity,ECC_Visibility,FCollisionShape::MakeSphere(14.),Params))
+            Observer=Hit.Location+Hit.Normal*7.;
+        const FRotator Aim=(Door-Observer).Rotation();
+        FVector OnFoot=Transfer>0?StartEye:EndEye;
+        FRotator Walking=Transfer>0?StartAim:FRotator(-7.,R.Root->GetComponentRotation().Yaw+(EntrySide?-52.:52.),0.);
+        double Toward=Transfer>0?T:1.-T;
+        double Leave=FMath::SmoothStep(0.,.23,Toward),Seat=FMath::SmoothStep(.70,1.,Toward);
+        Out.Location=FMath::Lerp(FMath::Lerp(OnFoot,Observer,Leave),Out.Location,Seat);
+        Out.Rotation=FQuat::Slerp(FQuat::Slerp(Walking.Quaternion(),Aim.Quaternion(),Leave),Out.Rotation.Quaternion(),Seat).Rotator();
+    }
     if(MapOpen){
         Out.Location=GetActorLocation()+FVector(0,0,79000);
         Out.Rotation=FRotator(-90,0,0);
         Out.FOV=72;
-    }else if(City&&City->Ready)City->ReflectRoad(Out);
+    }
+#if WITH_DEV_AUTOMATION_TESTS
+    if(City&&City->Ready&&City->Atlas->Check&&City->Atlas->Check->CameraOn){
+        const auto& Sample=*City->Atlas->Check;
+        Out.Location=Sample.Camera;
+        Out.Rotation=(Sample.Aim-Sample.Camera).Rotation();Out.FOV=68.f;
+        if(Sample.Stand){
+            if(Sample.Ortho>0.){
+                Out.ProjectionMode=ECameraProjectionMode::Orthographic;Out.OrthoWidth=Sample.Ortho;
+                Out.bAutoCalculateOrthoPlanes=false;Out.OrthoNearClipPlane=10.;Out.OrthoFarClipPlane=7800.;
+                if(Out.Rotation.Pitch< -89.)Out.Rotation.Roll=90.;
+            }
+            PP.bOverride_VignetteIntensity=PP.bOverride_LensFlareIntensity=true;
+            PP.BloomIntensity=PP.LensFlareIntensity=PP.VignetteIntensity=PP.MotionBlurAmount=0.f;
+            PP.ReflectionMethod=EReflectionMethod::None;
+            PP.bOverride_AutoExposureMinBrightness=PP.bOverride_AutoExposureMaxBrightness=true;
+            PP.AutoExposureMinBrightness=PP.AutoExposureMaxBrightness=2.1f;
+            PP.ColorContrast=PP.ColorSaturation=PP.ColorGainHighlights=PP.ColorGammaShadows=FVector4(1,1,1,1);
+        }
+    }
+#endif
+    if(City&&City->Ready&&!MapOpen&&Out.ProjectionMode==ECameraProjectionMode::Perspective)City->ReflectRoad(Out);
 }
 
 void ABayWalker::ImpactTest(FVector StartPoint,float Yaw,double InitialSpeed){
@@ -1361,7 +1539,7 @@ void ABayWalker::TestFrame(){
         if(TestStep==70){City->Night=false;City->Raining=false;City->Atmosphere();}
         if(TestStep==109)Shot(TEXT("RoofDay.png"));
         if(TestStep>=112){
-            for(auto& Vehicle:City->Atlas->Fleet)if(Vehicle.Link&&Vehicle.Detailed){
+            for(auto& Vehicle:City->Atlas->Fleet)if(Vehicle.Link){
                 auto* Car=Vehicle.Root;
                 FVector Eye=Car->GetComponentLocation()+Car->GetForwardVector()*327.-Car->GetRightVector()*357.+FVector(0,0,164);
                 SetActorLocation(Eye-FVector(0,0,68));
@@ -1471,6 +1649,9 @@ void ABayHUD::DrawHUD(){
     auto* P=Cast<ABayWalker>(GetOwningPawn());
     if(!Canvas||!P||!P->City||!P->City->Ready)return;
     const FLinearColor Ice(.36f,.81f,.95f),Gold(1,.69f,.32f),White(.89f,.94f,.99f),Panel(.006f,.013f,.025f,.83f);
+#if WITH_DEV_AUTOMATION_TESTS
+    if(P->City->Atlas->Check&&P->City->Atlas->Check->Frame>=210)return;
+#endif
     const float W=Canvas->SizeX,H=Canvas->SizeY;
     if(!P->MapOpen&&P->Driving)P->City->Atlas->DrawLens(this,W,H);
     if(P->City->Atlas)P->City->Atlas->Draw(this,P,W,H);
@@ -1480,14 +1661,29 @@ void ABayHUD::DrawHUD(){
     };
     const FVector At=P->GetActorLocation();
     FString Mode=P->Driving?TEXT("DRIVE"):P->Free?TEXT("FREECAM"):P->Room?TEXT("INTERIOR"):TEXT("WALK");
-    FString Action=TEXT("F   Freecam");
-    if(P->Driving)Action=FString::Printf(TEXT("%03.0f MPH     %s"),FMath::Abs(P->Speed)/44.704,
-        P->Height==0?TEXT("AUTO"):P->Height==1?TEXT("LIFT"):TEXT("LOW"));
-    else if(P->Room)Action=TEXT("I   Return to street");
-    else if(P->Free)Action=TEXT("Q / E   Down / up");
-    else if(FVector::Dist(At,P->City->Car->GetActorLocation())<590.)Action=TEXT("E   Enter car");
-    else for(FVector Door:Doors)if(FVector::Dist2D(At,Door)<620.)Action=TEXT("I   Enter building");
-    DrawRect(Panel,20,20,222,66);
+    const bool Pad=P->UsingGamepad;
+    FString Action=Pad?TEXT("B   Freecam"):TEXT("F   Freecam");
+    auto& Atlas=*P->City->Atlas;
+    auto& Vehicle=*Atlas.Current;
+    int Side=0;
+    if(P->Transferring())Action=P->Transfer>0?TEXT("Getting in"):TEXT("Getting out");
+    else if(P->Driving){
+        FString Gear=Vehicle.Gear<0?TEXT("R"):Vehicle.Data->Plant==Motor::EV?TEXT("D"):FString::Printf(TEXT("D%d"),Vehicle.Gear);
+        Action=FString::Printf(TEXT("%03.0f MPH    %s    %s    %s"),FMath::Abs(P->Speed)/44.704,*Gear,
+            P->Height==0?TEXT("AUTO"):P->Height==1?TEXT("LIFT"):TEXT("LOW"),
+            Vehicle.Hazard?TEXT("< >"):Vehicle.Signal<0?TEXT("<"):Vehicle.Signal>0?TEXT(">"):Vehicle.HighBeam&&Vehicle.Lights?TEXT("HI"):TEXT(""));
+    }
+    else if(P->Room)Action=Pad?TEXT("X   Return to street"):TEXT("I   Return to street");
+    else if(P->Free)Action=Pad?TEXT("LT / RT   Down / up"):TEXT("Q / E   Down / up");
+    else if(auto* Nearby=Atlas.Closest(At,Side))Action=FString::Printf(TEXT("%s   %s %s"),Pad?TEXT("Y"):TEXT("E"),
+        FMath::Abs(Nearby->Speed)>27.?TEXT("Stop"):TEXT("Enter"),Nearby->Data->Name);
+    else for(FVector Door:Doors)if(FVector::Dist2D(At,Door)<620.)Action=Pad?TEXT("X   Enter building"):TEXT("I   Enter building");
+    DrawRect(Panel,20,20,254,66);
+    if(Atlas.MessageLife>0&&!P->Help){
+        float Width=0,Height=0;GetTextSize(Atlas.Message,Width,Height,nullptr,1.1f);
+        DrawRect(Panel,(W-Width)*.5f-18,H-108,Width+36,36);
+        Label(Atlas.Message,(W-Width)*.5f,H-98,Gold,1.1f);
+    }
     DrawRect(Ice,20,20,3,66);
     Label(TEXT("MIDTOWN   /   ")+Mode,36,30,Ice,1.12f);
     Label(Action,36,56,White,1.1f);
@@ -1505,22 +1701,64 @@ void ABayHUD::DrawHUD(){
 
     DrawRect(Panel,20,H-54,670,34);
     const bool Full=InFullscreen(GetWorld());
-    if(W>875){
+    if(W>875&&!Pad){
         DrawRect(Panel,W-184,H-54,164,34);
         Label(Full?TEXT("F11   Exit fullscreen"):TEXT("F11   Fullscreen"),W-170,H-45,Ice);
     }
-    Label(TEXT("WASD   Move      R   Rain      N   Time      L   Headlights      M   Map      1   Reset      2   Circuit      H   Controls"),34,H-45,White);
+    if(Pad){
+        FString Hint=P->Driving?TEXT("RT   Gas     LT   Brake / reverse     A   Handbrake     Y   Exit"):
+            P->Free?TEXT("LS   Fly     RS   Look     LB   Boost     B   Land"):
+            P->Room?TEXT("LS   Move     RS   Look     X   Return to street"):
+            TEXT("LS   Move     RS   Look     A   Jump     LB   Sprint     B   Fly");
+        Label(P->Help?TEXT("B   Resume      A   Fullscreen      X   Reset      Y   Start circuit"):
+            Hint+TEXT("       View   Map      Menu   Controls"),34,H-45,White);
+    }else Label(TEXT("WASD   Move      R   Rain      N   Time      L   Headlights      M   Map      1   Reset      2   Circuit      H   Controls"),34,H-45,White);
     if(P->RampBlend>.02)Label(FString::Printf(TEXT("SPEED RAMP   %.2fx"),UGameplayStatics::GetGlobalTimeDilation(P)),W-186,36,Gold);
     if(P->Help){
-        DrawRect(Panel,20,94,338,250);
-        Label(TEXT("E   Enter or exit a stopped car"),35,108,Gold);
-        Label(TEXT("C   Camera       J   Air suspension"),35,134,White);
-        Label(TEXT("Space   Brake or jump      Shift   Sprint"),35,160,White);
-        Label(TEXT("F   Fly      Q / E   Down / up      I   Interior"),35,186,White);
-        Label(TEXT("+ / -   Look speed      O   Ambient occlusion"),35,212,White);
-        Label(FString::Printf(TEXT("Hold T   Speed ramp      K   Shake %s"),P->ShakeEnabled?TEXT("on"):TEXT("off")),35,238,White);
-        Label(FString::Printf(TEXT("P   Planar reflections %s"),P->City->PlanarEnabled?TEXT("on"):TEXT("off")),35,264,White);
-        const bool Hot=HoverDisplay(Cast<APlayerController>(P->GetController()));
+        DrawRect(Panel,20,94,658,250);
+        if(Pad){
+            DrawRect(Panel,20,347,658,81);
+            Label(TEXT("LS press   Horn      B   Hazards      X   High beams      Hold X for more"),35,355,Gold);
+            Label(TEXT("X + left / right   Turn signals       X + up / down   Hood / trunk"),35,379,White);
+            Label(TEXT("X + B   Doors      X + A   Wipers      X + RB   Emergency lights and siren"),35,403,White);
+        }else{
+            DrawRect(Ice,358,110,1,218);
+            Label(TEXT("VEHICLE"),374,108,Gold);
+            Label(TEXT("Z / X   Turn signals     G   Hazards"),374,134,White);
+            Label(TEXT("V   Horn       B   High beams"),374,160,White);
+            Label(TEXT("F   Automatic wipers"),374,186,White);
+            Label(TEXT("Tab   Emergency lights and siren"),374,212,White);
+            Label(TEXT("U   Hood       Y   Trunk"),374,238,White);
+            Label(TEXT("Backslash   Open or close doors"),374,264,White);
+            Label(TEXT("Stop before opening panels"),374,305,Ice);
+        }
+        if(Pad){
+            Label(TEXT("XBOX    /    IN GAME"),35,108,Gold);
+            Label(TEXT("LS   Move / steer       RS   Look"),35,134,White);
+            Label(TEXT("Y   Enter or exit        X   Visit building"),35,160,White);
+            Label(TEXT("A   Jump / handbrake      B   Freecam"),35,186,White);
+            Label(TEXT("LB   Sprint / slow motion      RB   Camera"),35,212,White);
+            Label(TEXT("D-pad   Up   Lights       Down   Suspension"),35,238,White);
+            Label(TEXT("             Left   Time        Right   Rain"),35,264,White);
+            DrawRect(Ice,358,110,1,218);
+            Label(TEXT("MENU    /    B   RESUME"),374,108,Gold);
+            Label(TEXT("X   Reset       Y   Start circuit"),374,134,White);
+            Label(FString::Printf(TEXT("Left / right    Look speed   %.0f%%"),P->LookSensitivity/.0032),374,160,White);
+            Label(FString::Printf(TEXT("Up    Ambient occlusion   %s"),P->AmbientOcclusion?TEXT("on"):TEXT("off")),374,186,White);
+            Label(FString::Printf(TEXT("LB    Camera shake   %s"),P->ShakeEnabled?TEXT("on"):TEXT("off")),374,212,White);
+            Label(FString::Printf(TEXT("RB    Reflections   %s"),P->City->PlanarEnabled?TEXT("on"):TEXT("off")),374,238,White);
+            Label(TEXT("View    Open GPS map"),374,264,Ice);
+            Label(TEXT("Release RS to center the car camera"),374,305,Ice);
+        }else{
+            Label(TEXT("E   Stop a driver, get in or get out"),35,108,Gold);
+            Label(TEXT("C   Camera       J   Air suspension"),35,134,White);
+            Label(TEXT("Space   Brake or jump      Shift   Sprint"),35,160,White);
+            Label(TEXT("F   Fly      Q / E   Down / up      I   Interior"),35,186,White);
+            Label(TEXT("+ / -   Look speed      O   Ambient occlusion"),35,212,White);
+            Label(FString::Printf(TEXT("Hold T   Speed ramp      K   Shake %s"),P->ShakeEnabled?TEXT("on"):TEXT("off")),35,238,White);
+            Label(FString::Printf(TEXT("P   Planar reflections %s"),P->City->PlanarEnabled?TEXT("on"):TEXT("off")),35,264,White);
+        }
+        const bool Hot=!Pad&&HoverDisplay(Cast<APlayerController>(P->GetController()));
         const FLinearColor Ink=Hot?Panel:Ice;
         const FVector2D O=DisplayButton.Min,D=DisplayButton.GetSize();
         DrawRect(Hot?Ice:FLinearColor(.022f,.116f,.165f,.98f),O.X,O.Y,D.X,D.Y);
@@ -1530,6 +1768,6 @@ void ABayHUD::DrawHUD(){
             DrawLine(X,Y,X,Y+J*(Full?4:-4),Ink,1.75f);
         }
         Label(Full?TEXT("Exit fullscreen"):TEXT("Fullscreen"),O.X+44,O.Y+10,Ink,1.13f);
-        Label(TEXT("F11"),O.X+D.X-42,O.Y+10,Ink,1.07f);
+        Label(Pad?TEXT("A"):TEXT("F11"),O.X+D.X-42,O.Y+10,Pad?FLinearColor(.35f,1.f,.48f):Ink,1.07f);
     }
 }

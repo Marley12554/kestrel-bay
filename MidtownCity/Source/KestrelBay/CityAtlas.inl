@@ -13,11 +13,7 @@ struct FRoad { int32 A,B,Name; float Radius; uint8 Both,Kind; };
 struct FNode { FVector P; TArray<int32> Adj; bool Reach=false; };
 struct FBlock {int32 Offset=0,Bytes=0;TArray<int32> Roads;};
 struct FChunk {TArray<USceneComponent*> Parts;};
-struct FCar {USceneComponent* Root=nullptr; int32 Link=0; double Along=0,Speed=0,Lane=0;
-    UPrimitiveComponent* Distant=nullptr;
-    UStaticMeshComponent* Detailed=nullptr;
-    bool Close=false;
-};
+struct FCar { UBoxComponent* Root=nullptr; int32 Link=0; double Along=0,Speed=0,Lane=0; };
 struct FGeo:FBatch{
     void Face(FVector A,FVector B,FVector C,FVector D,FColor Color){
         const FVector N=((B-A)^(C-A)).GetSafeNormal();
@@ -155,7 +151,7 @@ struct FCityAtlas {
         }
         Mip.BulkData.Unlock();G->Chart->UpdateResource();
         UE_LOG(LogTemp,Display,TEXT("NYC loaded %d buildings / %d tiles, %d links / %d routable nodes"),Buildings,Cells,Count,Reach);
-        return LoadScan();
+        return LoadScan()&&ReadTraffic();
     }
     bool LoadScan(){
         TArray<uint8> Bytes;
@@ -256,6 +252,7 @@ struct FCityAtlas {
         const auto* Block=Index.Find(Key);if(!Block)return;
         auto& Tile=Chunks.Add(Key);
         NY::FGeo BuildingsMesh,Asphalt,Trim,Posts,Support;
+        Motor::FSurface Signs;
         // The survey, coastline and streamed roads can meet several cm apart.
         // Back them with short, overlapping strips from the land mask. Keep
         // open water uncovered, with dedicated support under bridge decks.
@@ -278,6 +275,8 @@ struct FCityAtlas {
         Buildings(Key,*Block,BuildingsMesh);
         int32 Choice=0;double Rank=0;
         for(int32 Link:Block->Roads){
+            Furniture(Link,Signs);
+            if(Road(Link).Both)Furniture(-Link,Signs);
             const auto& R=Road(Link);
             const FVector U=A(Link),V=B(Link),Mid=(U+V)*.5,Dir=(V-U).GetSafeNormal2D(),Side=NY::Right(Dir);
             const double Len=(V-U).Size(),W=R.Radius;
@@ -319,6 +318,7 @@ struct FCityAtlas {
                 if(Solid&&!Ground)Mesh->SetCollisionResponseToChannel(ECC_GameTraceChannel1,ECR_Block);
             }
         };
+        if(auto* Mesh=Signs.Install(Root,G->Facade,false))Tile.Parts.Add(Mesh);
         Put(Support,true,true);
         Put(BuildingsMesh,false,true);Put(Asphalt,true,true);Put(Trim,false,false);Put(Posts,false,true);
     }
@@ -354,7 +354,7 @@ struct FCityAtlas {
             if(!Chunks.Contains(K))Need.Add(K);
             if(Delta.Size2D()<38200.)for(int32 L:Tile->Roads){
                 FVector Mid=(A(L)+B(L))*.5;
-                if(FVector::DistSquared2D(P,Mid)<21500.*21500.&&Road(L).Kind==1&&Nodes[Begin(L)].Reach)Nearby.Add(L);
+                if(FVector::DistSquared2D(P,Mid)<23500.*23500.&&Road(L).Radius>=225.&&Nodes[Begin(L)].Reach)Nearby.Add(L);
             }
         }
         Need.Sort([&](auto I,auto J){return FVector::DistSquared2D(P,NY::Centre(I))<FVector::DistSquared2D(P,NY::Centre(J));});
@@ -391,183 +391,12 @@ struct FCityAtlas {
             }
         }
     }
-    // One indexed mesh shared by all the near cars. A position can have
-    // multiple normals/UVs where the scanner atlas has a seam.
-    UStaticMesh* BuildTrafficMesh(UMaterialInterface* Material){
-        TArray<uint8> Bytes;
-        if(!Material||!FFileHelper::LoadFileToArray(Bytes,*(FPaths::ProjectContentDir()/TEXT("Bay/CoupeDetail.bin"))))return nullptr;
-        FMemoryReader In(Bytes);
-        int32 N=0,M=0;In<<N<<M;
-        if(N<3||M<3||M%3||8+48LL*N+4LL*M!=Bytes.Num())return nullptr;
-        FMeshDescription Source;
-        FStaticMeshAttributes Attr(Source);
-        Attr.Register();
-        Source.ReserveNewVertices(N);
-        Source.ReserveNewVertexInstances(N);
-        Source.ReserveNewTriangles(M/3);
-        Source.ReserveNewEdges(M/2);
-        const FPolygonGroupID Group=Source.CreatePolygonGroup();
-        Attr.GetPolygonGroupMaterialSlotNames()[Group]=TEXT("Coupe");
-        auto Pos=Source.GetVertexPositions();
-        auto UV=Attr.GetVertexInstanceUVs();UV.SetNumChannels(1);
-        auto Normal=Attr.GetVertexInstanceNormals();
-        auto Tangent=Attr.GetVertexInstanceTangents();
-        auto Sign=Attr.GetVertexInstanceBinormalSigns();
-        for(int32 I=0;I<N;I++){
-            float V[12];In.Serialize(V,sizeof(V));
-            const FVertexID ID=Source.CreateVertex();
-            Pos[ID]=FVector3f(V[0],V[1],V[2]);
-            const FVertexInstanceID Corner=Source.CreateVertexInstance(ID);
-            FVector3f Axis(V[3],V[4],V[5]),T(V[6],V[7],V[8]);
-            if(!Axis.Normalize())Axis=FVector3f(0,0,1);
-            if(!T.Normalize())T=FMath::Abs(Axis.Z)>.98f?FVector3f(1,0,0):(Axis^FVector3f(0,0,1)).GetSafeNormal();
-            Normal[Corner]=Axis;Tangent[Corner]=T;Sign[Corner]=V[9];
-            UV.Set(Corner,0,FVector2f(V[10],V[11]));
-        }
-        for(int32 I=0;I<M;I+=3){
-            int32 IA,IB,IC;In<<IA<<IB<<IC;
-            if(uint32(IA)>=uint32(N)||uint32(IB)>=uint32(N)||uint32(IC)>=uint32(N))return nullptr;
-            FVertexInstanceID Tri[]={FVertexInstanceID(IA),FVertexInstanceID(IB),FVertexInstanceID(IC)};
-            Source.CreateTriangle(Group,MakeArrayView(Tri));
-        }
-        auto* Mesh=NewObject<UStaticMesh>(G,NAME_None,RF_Transient);
-        Mesh->GetStaticMaterials().Add(FStaticMaterial(Material,TEXT("Coupe")));
-        UStaticMesh::FBuildMeshDescriptionsParams Params;
-        Mesh->bAllowCPUAccess=true;Params.bAllowCpuAccess=true;Params.bFastBuild=true;Params.bBuildSimpleCollision=false;
-        Params.bMarkPackageDirty=false;Params.bCommitMeshDescription=false;
-        if(!Mesh->BuildFromMeshDescriptions({&Source},Params))return nullptr;
-        UE_LOG(LogTemp,Display,TEXT("NYC traffic detail ready: %d triangles, %d UV vertices, %s"),M/3,N,*Material->GetName());
-        return Mesh;
-    }
     #include "CrashPhysics.inl"
     #include "StreetEffects.inl"
-    void CreateFleet(){
-        PrepareTaxi();
-        static const FColor Tints[]={FColor(236,236,226),FColor(155,25,18),FColor(30,93,164),FColor(64,68,76),FColor(255,174,28),FColor(41,125,114)};
-        auto* Material=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/Materials/M_ScanCoupe.M_ScanCoupe"));
-        auto* Model=BuildTrafficMesh(Material);
-        if(Model)for(const auto& Colour:Tints){
-            auto* Instance=UMaterialInstanceDynamic::Create(Material,G);
-            Instance->SetVectorParameterValue(TEXT("Paint"),FLinearColor::FromSRGBColor(Colour));
-            G->CoupePaint.Add(Instance);
-        }
-        for(int32 I=0;I<20;I++){
-            NY::FGeo Paint;Paint.Copy(Scan,FVector::ZeroVector,FVector(1,0,0),1.,Tints[I%6]);
-            const FVector Offset(0,0,-54);
-            auto* Vehicle=G->GetWorld()->SpawnActor<AActor>();
-            auto* Chassis=NewObject<UBoxComponent>(Vehicle);Vehicle->SetRootComponent(Chassis);
-            Chassis->SetMobility(EComponentMobility::Movable);
-            Chassis->InitBoxExtent({208,91,53});
-            Chassis->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-            Chassis->SetCollisionObjectType(ECC_Vehicle);
-            Chassis->SetCollisionResponseToAllChannels(ECR_Ignore);
-            Chassis->SetCollisionResponseToChannel(ECC_Pawn,ECR_Block);
-            Chassis->SetCollisionResponseToChannel(ECC_Vehicle,ECR_Block);
-            Chassis->SetCollisionResponseToChannel(ECC_WorldStatic,ECR_Block);
-            Chassis->SetGenerateOverlapEvents(false);
-            Chassis->RegisterComponent();RegisterHull(Chassis,1490.);
-            auto* Body=Paint.Install(Chassis,G->Facade,false);
-            Body->SetRelativeLocation(Offset);
-            // The light clusters stay visible across both detail levels.
-            for(double S:{-1.,1.}){
-                Paint.Box({193,64*S,64},{7,0,0},{0,13,0},{0,0,4},FColor(150,202,250,0));
-                Paint.Box({-208,64*S,69},{6,0,0},{0,18,0},{0,0,4},FColor(238,12,3,0));
-            }
-            auto* Lamps=Paint.Install(Chassis,G->Facade,false);
-            Lamps->SetRelativeLocation(Offset);
-            NY::FCar& Entry=Fleet.AddDefaulted_GetRef();
-            Entry.Root=Chassis;Entry.Distant=Body;
-            if(Model){
-                auto* High=NewObject<UStaticMeshComponent>(Root->GetOwner());
-                High->SetupAttachment(Chassis);
-                High->SetMobility(EComponentMobility::Movable);
-                High->SetRelativeLocation(Offset);
-                High->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-                High->SetCanEverAffectNavigation(false);
-                High->SetStaticMesh(Model);
-                High->SetMaterial(0,G->CoupePaint[I%6]);
-                High->RegisterComponent();
-                Entry.Detailed=High;
-            }
-            Chassis->SetVisibility(false,true);
-        }
-    }
-    void Cars(FVector Player,FVector Forward,float Dt){
-        for(auto& Car:Fleet){
-            auto* Hull=CastChecked<UBoxComponent>(Car.Root);
-            const FVector Offset=Car.Root->GetComponentLocation()-Player;
-            if(Car.Link&&(Offset.Size2D()>20900||((Offset|Forward)<-8500&&Offset.Size2D()>11400))){
-                Car.Link=0;Recycle(Hull);
-            }
-            if(!Car.Link){
-                if(Nearby.IsEmpty())continue;
-                for(int32 K=0;K<8;K++){
-                    int32 L=Nearby[Rng.RandRange(0,Nearby.Num()-1)];
-                    if(Road(L).Both&&Rng.FRand()<.5f)L=-L;
-                    const double Len=FVector::Dist2D(A(L),B(L));if(Len<1700.)continue;
-                    const double T=Rng.FRandRange(.18f,.82f);
-                    const FVector P=FMath::Lerp(A(L),B(L),T);
-                    const double Dist=FVector::Dist2D(P,Player);
-                    if(Dist<1950.||Dist>16900.||((P-Player)|Forward)<-6800.||FVector::Dist2D(P,G->Car->GetActorLocation())<950.)continue;
-                    bool Free=true;
-                    for(const auto& Other:Fleet)if(Other.Link&&FVector::Dist2D(P,Other.Root->GetComponentLocation())<1020.){Free=false;break;}
-                    if(!Free)continue;
-                    Car.Link=L;Car.Along=T*Len;Car.Speed=Rng.FRandRange(530.f,890.f);
-                    Car.Lane=Road(L).Both?FMath::Min(177.,Road(L).Radius*.45):0.;
-                    FVector D=(B(L)-A(L)).GetSafeNormal2D();
-                    Deploy(Hull,P+NY::Right(D)*Car.Lane+NY::Z*61,D.Rotation(),Car.Speed);
-                    break;
-                }
-                if(!Car.Link)continue;
-            }
-            if(Car.Detailed){
-                // Hysteresis prevents repeated switching at the range limit.
-                Car.Close=FVector::DistSquared2D(Player,Hull->GetComponentLocation())<FMath::Square(Car.Close?5800.:4800.);
-                auto* Skin=ChassisStates.FindChecked(Hull).Skin;
-                const bool High=Car.Close&&!Skin;
-                if(Car.Detailed->IsVisible()!=High)Car.Detailed->SetVisibility(High);
-                if(Skin&&Skin->IsVisible()!=Car.Close)Skin->SetVisibility(Car.Close);
-                if(Car.Distant->IsVisible()==Car.Close)Car.Distant->SetVisibility(!Car.Close);
-            }
-            if(Hull->GetComponentLocation().Z< -80.){Recycle(Hull);Car.Link=0;continue;}
-            if(Sliding(Hull,Dt)){Car.Speed=0;continue;}
-            const FVector At=Hull->GetComponentLocation(),D=(B(Car.Link)-A(Car.Link)).GetSafeNormal2D();
-            double Desired=Road(Car.Link).Kind==1?845.:1350.;
-            auto Follow=[&](FVector P){
-                const FVector V=P-At;
-                const double Ahead=V|D;
-                if(Ahead>0&&Ahead<1500&&FMath::Abs(V|NY::Right(D))<221.)Desired=FMath::Min(Desired,FMath::Max(0.,(Ahead-555.)*1.9));
-            };
-            Follow(G->Car->GetActorLocation()); Follow(G->StreetActors[0]->GetComponentLocation());
-            for(auto& Other:Fleet)if(Other.Link && &Other!=&Car)Follow(Other.Root->GetComponentLocation());
-            for(const auto& Person:G->People)if(Person.Moving&&Person.Crossing!=2)Follow(Person.Position);
-            const double Length=FVector::Dist2D(A(Car.Link),B(Car.Link));
-            const int32 Junction=End(Car.Link);
-            const auto& JunctionLinks=Nodes[Junction].Adj;
-            const bool Avenue=FMath::Abs(D.X)>FMath::Abs(D.Y);
-            if(JunctionLinks.Num()>2&&(Avenue?G->Cycle>=17.:G->Cycle<23.||G->Cycle>=40.)){
-                if(Length-Car.Along>460.)Desired=FMath::Min(Desired,FMath::Sqrt(FMath::Max(0.,(Length-Car.Along-680.)*820.)));
-            }
-            Car.Speed=FMath::FInterpConstantTo(Car.Speed,Desired,double(Dt),Car.Speed<Desired?274.:890.);
-            Car.Along+=Car.Speed*Dt;
-            if(Car.Along>=Length){
-                int32 Next=0;double Best=-3.;
-                for(int32 L:JunctionLinks){
-                    if(L==-Car.Link||(L<0&&!Road(L).Both)||!Nodes[End(L)].Reach)continue;
-                    const double Score=((B(L)-A(L)).GetSafeNormal2D()|D)+Rng.FRandRange(0.,1.42);
-                    if(Score>Best){Best=Score; Next=L;}
-                }
-                if(!Next){
-                    Recycle(Hull);Car.Link=0;continue;
-                }
-                Car.Along-=Length;Car.Link=Next;Trips++;
-            }
-            const FVector Face=(B(Car.Link)-A(Car.Link)).GetSafeNormal2D();
-            Car.Lane=FMath::FInterpTo(Car.Lane,Road(Car.Link).Both?FMath::Min(177.,Road(Car.Link).Radius*.45):0.,double(Dt),4.);
-            FVector Want=A(Car.Link)+Face*Car.Along+NY::Right(Face)*Car.Lane+NY::Z*55;
-            FollowRoute(Hull,Want,Face,Car.Speed,Dt);
-        }
-    }
+    #include "MotorPool.inl"
+    #include "TrafficBrain.inl"
+    #include "Mechanical.inl"
+    #include "FleetReview.inl"
     int32 NearestNode(FVector P)const{
         int32 Best=-1;double Min=DBL_MAX;
         for(int32 K=0;K<Nodes.Num();K++)if(Nodes[K].Reach){
@@ -627,32 +456,31 @@ struct FCityAtlas {
     static FVector2D Screen(FVector P){return FVector2D(P.Y,-P.X);}
     static FVector World(FVector2D P){return FVector(-P.Y,P.X,0);}
     void Fit(){Span=6990000.;Focus={-720000,872000,0};}
-    void MapInput(ABayWalker* Walker,APlayerController* PC,float Dt){
+    void MapInput(ABayWalker* Walker,APlayerController* PC,const FXboxInput& Pad,double Dt){
         auto Press=[PC](FKey K){return PC->WasInputKeyJustPressed(K);};
-        if(Press(EKeys::M)|| (Walker->MapOpen&&Press(EKeys::Escape)))Walker->MapOpen=!Walker->MapOpen;
+        if(Press(EKeys::M)||Pad.View||(Walker->MapOpen&&(Press(EKeys::Escape)||Pad.B)))Walker->MapOpen=!Walker->MapOpen;
         if(Walker->MapOpen!=MapWasOpen){
             MapWasOpen=Walker->MapOpen;Drag=false;
-            if(MapWasOpen)Walker->Help=false;
-            PC->bShowMouseCursor=MapWasOpen;
             if(MapWasOpen){
+                Walker->Help=false;
                 Focus=Walker->GetActorLocation();Span=192000.;
-                PC->SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false).SetLockMouseToViewportBehavior(EMouseLockMode::LockOnCapture));
-            }else PC->SetInputMode(FInputModeGameOnly());
+            }
         }
         if(!Walker->MapOpen)return;
         int32 W,H;PC->GetViewportSize(W,H);if(H<100)return;
         float MX=0,MY=0;
-        PC->GetMousePosition(MX,MY);Cursor=FVector2D(MX,MY);
         FVector2D Centre(W*.5,H*.5);
+        if(Walker->UsingGamepad)Drag=false;
+        Cursor=!Walker->UsingGamepad&&PC->GetMousePosition(MX,MY)?FVector2D(MX,MY):Centre;
         FVector Offset=World(Cursor-Centre)/H;
         auto Held=[PC](FKey K){return PC->IsInputKeyDown(K);};
         const double Zoom=(Press(EKeys::MouseScrollDown)?1.:0.)-(Press(EKeys::MouseScrollUp)?1.:0.)+
-            (Held(EKeys::Hyphen)-Held(EKeys::Equals))*Dt*3.;
+            (Held(EKeys::Hyphen)-Held(EKeys::Equals)+Pad.LT-Pad.RT)*Dt*3.;
         if(Zoom!=0.){
             const double Old=Span;Span=FMath::Clamp(Span*FMath::Pow(1.55,Zoom),17000.,6990000.);
             Focus+=Offset*(Old-Span);
         }
-        if(Press(EKeys::LeftMouseButton)){Drag=true;MouseDown=Cursor;DragFocus=Focus;}
+        if(!Walker->UsingGamepad&&Press(EKeys::LeftMouseButton)){Drag=true;MouseDown=Cursor;DragFocus=Focus;}
         if(Drag){
             Focus=DragFocus-World(Cursor-MouseDown)*(Span/H);
             if(!Held(EKeys::LeftMouseButton)){
@@ -660,21 +488,27 @@ struct FCityAtlas {
                 Drag=false;
             }
         }
-        Focus+=FVector(Held(EKeys::W)-Held(EKeys::S),Held(EKeys::D)-Held(EKeys::A),0)*Span*Dt*.7;
-        if(Press(EKeys::RightMouseButton))Clear();
-        if(Press(EKeys::Home)||Press(EKeys::Z)||(Zoom>0.&&Span>=6990000.))Fit();
-        if(Press(EKeys::X)){Focus=Walker->GetActorLocation();Span=108000.;}
+        Focus+=FVector(Held(EKeys::W)-Held(EKeys::S)+Pad.Move.Y,Held(EKeys::D)-Held(EKeys::A)+Pad.Move.X,0)*Span*Dt*.7;
+        if(Press(EKeys::RightMouseButton)||Pad.X)Clear();
+        if(Press(EKeys::Home)||Press(EKeys::Z)||Pad.RS||(Zoom>0.&&Span>=6990000.))Fit();
+        if(Press(EKeys::X)||Pad.LS){Focus=Walker->GetActorLocation();Span=108000.;}
         Focus.X=FMath::Clamp(Focus.X,-3530000.,2200000.);
         Focus.Y=FMath::Clamp(Focus.Y,-1040000.,2700000.);
-        if(Press(EKeys::Enter)&&Goal>=0){Travel(Walker);MapWasOpen=false; PC->bShowMouseCursor=false;PC->SetInputMode(FInputModeGameOnly());}
+        if(Pad.A)Navigate(Walker->GetActorLocation(),NearestNode(Focus));
+        if((Press(EKeys::Enter)||Pad.Y)&&Goal>=0){Travel(Walker);MapWasOpen=false;}
     }
     void Travel(ABayWalker* Walker){
         const FVector Here=Pin;
         FVector Dir=Path.Num()?(B(Path[0])-A(Path[0])).GetSafeNormal2D():FVector::ForwardVector;
-        Walker->ResetAt(false);Clear();
-        Stream(Here,Dir,0,true);
-        G->Car->SetActorLocationAndRotation(Here+NY::Z*58,Dir.Rotation(),false,nullptr,ETeleportType::TeleportPhysics);
-        Walker->SetActorLocation(Here+NY::Z*149,false,nullptr,ETeleportType::TeleportPhysics);
+        Clear();Stream(Here,Dir,0,true);
+        FVector Position=ClearPosition(*Current,Here,Dir.Rotation());
+        if(FVector::Dist2D(Position,Here)>17500.){
+            Walker->MapOpen=false;Notify(TEXT("Road blocked. Choose another destination."));return;
+        }
+        Current->Root->SetPhysicsLinearVelocity(FVector::ZeroVector);
+        Current->Root->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
+        Current->Speed=Current->Steer=0.;Walker->Step=-1;
+        G->Car->SetActorLocationAndRotation(Position,Dir.Rotation(),false,nullptr,ETeleportType::TeleportPhysics);
         Walker->EnterCar();
         Walker->GetController()->SetControlRotation(Dir.Rotation());
     }
@@ -784,11 +618,20 @@ struct FCityAtlas {
             Text(Info.Left(29),Origin.X+9,Origin.Y+Size+6,Goal>=0?Mint:Paper,.91);
             return;
         }
+        const bool Pad=Pawn->UsingGamepad;
+        if(Pad){
+            for(FVector2D Dir:{FVector2D(1,0),FVector2D(-1,0),FVector2D(0,1),FVector2D(0,-1)}){
+                Line(C+Dir*5.,C+Dir*16.,Deep,5.f);
+                Line(C+Dir*6.,C+Dir*15.,Orange,2.5f);
+            }
+        }
         Hud->DrawRect(Deep,0,0,W,58);Hud->DrawRect(Mint,22,17,3,25);
         Text(TEXT("NEW YORK CITY"),36,16,Paper,1.43);Text(Info,238,20,Mint,1.08);
-        Text(Goal>=0?TEXT("ENTER    Travel to pin"):TEXT("CLICK    Set GPS destination"),W-232,20,Orange,1.04);
+        Text(Pad?(Goal>=0?TEXT("A   Set pin     Y   Travel"):TEXT("A    Set GPS destination")):
+            (Goal>=0?TEXT("ENTER    Travel to pin"):TEXT("CLICK    Set GPS destination")),W-232,20,Orange,1.04);
         Hud->DrawRect(Deep,0,H-46,W,46);
-        Text(TEXT("M  Back       Wheel  Zoom       Drag  Pan       Z  Five boroughs       X  Recenter       Right click  Clear"),22,H-31,Paper,1.);
+        Text(Pad?TEXT("B   Back     LS   Pan     LT / RT   Zoom     X   Clear     Click LS   Recenter     Click RS   All boroughs"):
+            TEXT("M  Back       Wheel  Zoom       Drag  Pan       Z  Five boroughs       X  Recenter       Right click  Clear"),22,H-31,Paper,1.);
         double Meters=FMath::Pow(10.,FMath::FloorToDouble(FMath::LogX(10.,135./(Scale*100.))));
         if(Meters*100*Scale<34)Meters*=2.;
         double X=W-166;

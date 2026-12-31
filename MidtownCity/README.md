@@ -4,12 +4,31 @@ Run `git lfs pull` from the repository root to download the map before the first
 
 The game starts on Fifth Avenue next to the blue sedan. Click the game window to capture the mouse.
 
+## Xbox controller
+
+Connect an Xbox controller in Windows and focus the game window. Press **Menu** to see the controls. The game switches prompts as you move between the controller and keyboard. Push the right stick up to look up.
+
+| Situation | Controls |
+| --- | --- |
+| On foot | Left stick to walk, right stick to look, hold LB to sprint, A to jump |
+| Near a vehicle or a door | Y to enter or exit a stopped car, X to enter or leave a building |
+| Driving | Left stick to steer, RT to accelerate, LT to brake and then reverse, A for the handbrake |
+| Driving camera | Right stick to look, release to ease back to center or click to center immediately, RB to change cameras, hold LB for slow motion |
+| Freecam | B on foot to start or stop flying, left stick to move, RT to rise, LT to descend, hold LB to boost |
+| D-pad | Up for headlights, down for suspension, left for time of day, right for rain |
+| Map | View to open, left stick to pan, RT to zoom in, LT to zoom out, click the left stick to recenter or the right stick to see all boroughs |
+| GPS | Aim the center crosshair and press A to set a waypoint, X to clear it, Y to travel, B or View to close |
+| Menu | A for fullscreen, X to reset on Fifth Avenue, Y to start the circuit, B or Menu to return |
+| Menu settings | D-pad left or right to adjust look speed, up for ambient occlusion, LB for camera shake, RB for planar reflections |
+
+## Keyboard and mouse
+
 | Control | Action |
 | --- | --- |
 | F11 or Alt + Enter | Toggle fullscreen |
 | H | Show the cursor and controls. Click **Fullscreen** or **Exit fullscreen**. Press H or Esc to resume mouse look. |
 | Mouse, WASD, Shift | Look, move, sprint |
-| E, WASD, Space | Enter or leave a stopped car, drive, brake |
+| E, WASD, Space | Request a stop, enter or exit, drive, handbrake |
 | C, J, L | Cycle cameras, change suspension height, switch headlights |
 | Hold T while driving | Ease into 0.35× slow motion and release to return to normal |
 | K | Toggle chase camera shake and cornering roll |
@@ -23,11 +42,29 @@ The game starts on Fifth Avenue next to the blue sedan. Click the game window to
 | Enter on the map | Move the car and driver to the selected road |
 | 1, 2 | Reset on Fifth Avenue or start the five-checkpoint circuit |
 
+## Driving the fleet
+
+Every road vehicle uses the same actor for traffic, parking and player control. Walk up to a front door and press **E** or **Y** on Xbox. Approach the bus on the curb side. A slow driver can stop for you. Stay near the door until the handoff finishes. To leave, stop somewhere with room beside a door and press the same button. Vehicles you have driven remain parked with their damage during this session.
+
+| While driving | Keyboard | Xbox |
+| --- | --- | --- |
+| Cycle chase, distance and cockpit cameras | C | RB |
+| Horn | Hold V | Hold left stick click |
+| High beams | B | Tap X |
+| Left or right indicator | Z or X | Hold X and tap D-pad left or right |
+| Hazards | G | B |
+| Automatic wipers | F | X + A |
+| Hood or rear access, when stopped | U or Y | Hold X and tap D-pad up or down |
+| Doors, when stopped | Backslash | X + B |
+| Emergency lights on service vehicles | Tab | X + RB |
+
+Each vehicle has an editable child of `BP_MidtownVehicle` under `Content/Vehicles`. The C++ controller drives the same Chaos rigid body through a handoff, with custom wheel contacts for the driver and ground-constrained motion for other traffic. This keeps collision damage and vehicle settings attached to the car.
+
 ## Lighting, water and driving
 
 Use **N** to change time of day. Look south along Fifth Avenue in daylight to see shafts of sunlight between the buildings. **R** alternates between rainy and dry pavement. Drive through a puddle and look at the reflections near the tires. The chase camera eases into turns, checks for obstructions, pulls back with speed and widens its field of view under acceleration. Hold **T** for a smooth speed ramp. It slows the entire simulation, including the circuit timer.
 
-This Windows build targets DirectX 12 and Shader Model 6. Hardware ray tracing drives Lumen indirect lighting on supported GPUs. The main view uses screen-space reflections. A 576 × 324 mirrored camera adds off-screen reflections to wet streets. It switches off indoors, in aerial map view and on dry streets. Puddle depth and roughness control where these reflections appear, and the moving surface distorts them. If you need a lighter graphics setting, press **P**. **H** shows the current settings.
+This Windows build targets DirectX 12 and Shader Model 6. Supported GPUs use hardware ray tracing for Lumen lighting and reflections. The fallback uses screen-space lighting and reflections. A 576 × 324 mirrored camera adds off-screen reflections to wet streets. It switches off indoors, in aerial map view and on dry streets. Puddle depth and roughness control where these reflections appear, and the moving surface distorts them. If you need a lighter graphics setting, press **P**. **H** shows the current settings.
 
 A 192 by 192 shallow-water grid follows the player or sedan. Rain and tires disturb the surface. The simulation updates height and velocity at 90 Hz, and the pavement material uses the resulting slopes to bend reflections. This is a local ripple simulation for puddles. It does not simulate flooding, runoff or water entering buildings.
 
@@ -41,6 +78,10 @@ The expanded street scene has 108 walkers, 96 street lamps and 21 signalled inte
 
 ## Driving and collisions
 
+The driving camera returns to the car's heading over 0.45 seconds when you release the right stick. Mouse look, walking, and freecam keep the direction you choose.
+
+Traffic and the taxi can slide and spin on the flat street network. Their collision boxes clear the pavement and curbs. The player's car keeps its independent suspension.
+
 The player, taxi and traffic now transfer momentum on impact. A collision releases the traffic controller while the car slides. Hard impacts can disable a car until the traffic pool recycles it. Mesh dents follow contact position and impulse. They change the appearance of the panels while the collision box stays stable. Press **1** to reset and repair the Tesla. The wheels are a modeled interpretation of the 18-inch [Photon covers](https://shop.tesla.com/product/model-3-18_-photon-wheel-cover). The game adds overlapping road support at tile boundaries and an extra collision surface below surveyed land.
 
 The pedestrian rig includes shaped jackets, trousers, shoes, buttons, hats and cuffs. Injured walkers move with a limp and hold an arm close after getting up. The temporary lens effect clears faster with speed. Pools use the same planar capture as the wet road and expire after 28 seconds. Press **P** to disable the planar pass.
@@ -49,7 +90,9 @@ The pedestrian rig includes shaped jackets, trousers, shoes, buttons, hats and c
 
 The Model 3 uses its curved roof panel, windshield, rear window and side glass with a separate tinted, translucent material. The material picks up reflections and changes with the viewing angle and time of day. The sheet metal keeps the original clear coat.
 
-Nearby traffic shares a 204,472-triangle version of the Artec car scan with separate UV islands, tangent-space normals and 4096 × 4096 albedo, normal and packed occlusion/roughness/metallic textures. Cars switch to this model within 48 metres, and return to the 23,843-triangle version past 58 metres. The chassis and its collision shape stay the same. Billboards keep the lightweight scan. The scripted yellow taxi uses the detailed Model 3 shell, wheels and panoramic glass with its own roof lamp and livery.
+The roadster uses the [Artec car scan](https://www.artec3d.com/3d-models/car), and the Tesla keeps the Model 3 mesh. The other twelve designs use models by [vinish.dev](https://vinish.dev/free-3d-models/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The [source manifest](Tools/fleet_sources.json) lists each title, credit, source URL and original SHA-256. Adaptations include axle and body sizing, revised normals, texture atlases, driving controls, light circuits, working panels, mirror mounts and lower-detail meshes. The van has cargo shelving and the bus uses a new livery. Bus stops use [MTA Current Bus Stops](https://data.ny.gov/Transportation/MTA-Current-Bus-Stops/ai5j-txmn), matched to the street graph. Routes, schedules and driver behavior are approximations.
+
+The game includes the converted meshes, textures, Blueprints and traffic data. To rebake, put the GLBs under the manifest filenames in `MergeTools` beside `MidtownCity`. Run `Tools/fleet_mesh.py` with NumPy and Pillow. Build KestrelBayEditor, then run `Tools/fleet_assets.py` through Unreal's PythonScript commandlet with `-AllowCommandletRendering`. Regeneration rewrites Blueprint defaults. For the traffic data, run `Tools/traffic_rules.py` with the same roads2.csv used by nyc.py and the MTA export named transit-base.csv. The optional `-FleetCheck` development flag runs the vehicle checks, saves views under Saved and exits.
 
 After preparing the base scan, run node MidtownCity/Tools/coupe_uv.js and run Tools/coupe_detail.py with the same Python setup. Tools/vehicle_maps.py reads the original car_pbr.zip in MergeTools. Tools/vehicles.py builds M_ScanCoupe and M_PanoramaGlass with the Unreal PythonScript commandlet and -AllowCommandletRendering. The game loads the finished assets directly.
 

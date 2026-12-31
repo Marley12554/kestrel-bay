@@ -10,6 +10,42 @@ class UProceduralMeshComponent;
 class USpotLightComponent;
 class UMaterialInstanceDynamic;
 
+// A vehicle Blueprint is the actor the player and AI actually possess.
+// Mesh data contains the trim, glass, hinges, wheels and the reduced body.
+UCLASS(Blueprintable)
+class AMidtownVehicle : public AActor
+{
+    GENERATED_BODY()
+public:
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet") int32 ModelId=0;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet") FString MeshSource;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet") FString VehicleName;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet") TObjectPtr<UMaterialInterface> BodyMaterial;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet") TObjectPtr<UMaterialInterface> GlassMaterial;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float MassKg=1650;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float FrontWeight=.48f;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") FVector CenterOffset=FVector::ZeroVector;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") FVector CollisionExtent=FVector(234,92,39);
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float WheelRadius=34.5f;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float Wheelbase=287.5f;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float WheelTrack=159.6f;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float FrontAxle=149.2f;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float SpringRate=205;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Physics") float DamperRate=23;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Power") float PeakTorque=445;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Power") float FinalDrive=9;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Power") float TopMph=130;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Power") float SteeringLimit=34;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Power") float AudioGain=1;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Cabin") FVector CameraOffset=FVector::ZeroVector;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Cabin") FVector DriverSeat=FVector::ZeroVector;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Cabin") FVector PassengerSeat=FVector::ZeroVector;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Cabin") TArray<FVector> Pivots;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Cabin") TArray<FVector> LampSockets;
+    UPROPERTY(EditDefaultsOnly,BlueprintReadOnly,Category="Fleet|Cabin") float DoorDegrees=64;
+    UFUNCTION(BlueprintCallable,Category="Fleet") void ApplyFleetDefaults(int32 Slot);
+};
+
 struct FMidtownPedestrian {
     FVector From,To,Position;
     FVector SideStep=FVector::ZeroVector;
@@ -36,6 +72,15 @@ public:
     int32 ActivePools=0;
     UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> Facade;
     UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> PanoramicGlass;
+    UPROPERTY() TArray<TSubclassOf<AMidtownVehicle>> VehicleClasses;
+    UPROPERTY() TObjectPtr<UMaterialInterface> FleetFinish;
+    UPROPERTY() TObjectPtr<UMaterialInterface> FleetGlass;
+    UPROPERTY() TObjectPtr<UMaterialInterface> ScanFinish;
+    UPROPERTY() TObjectPtr<UMaterialInterface> FleetSpray;
+    UPROPERTY() TObjectPtr<UProceduralMeshComponent> Spindrift;
+    UPROPERTY() TObjectPtr<class USceneCaptureComponent2D> RearCamera;
+    UPROPERTY() TObjectPtr<class UTextureRenderTarget2D> RearImage;
+    UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> RearMaterial;
     UPROPERTY() TArray<TObjectPtr<UMaterialInstanceDynamic>> CoupePaint;
     UPROPERTY() TObjectPtr<class AExponentialHeightFog> Mist;
     UPROPERTY() TObjectPtr<class ADirectionalLight> Sun;
@@ -103,14 +148,28 @@ public:
     void ResetAt(bool Race);
     void EnterCar();
     void LeaveCar();
-    void Drive(float Dt,int Gas,int Turn,bool Brake);
+    void Interact();
+    void Transition(double Dt);
+    bool FindExit(int Side,FVector& Destination);
+    int32 Transfer=0,EntrySide=0;
+    double TransferTime=0.,TransferDuration=1.;
+    bool ChangeDriver=false,AccessoryCombo=false;
+    FVector EntryFoot{},StartEye{},EndEye{};
+    FRotator StartAim{};
+    bool Transferring()const{return Transfer!=0;}
+    void Drive(float Dt,double Gas,double Turn,bool Brake);
     void Visit();
     void TestFrame();
     bool Driving=false, Free=false, MapOpen=false, AmbientOcclusion=true, Help=false;
+    bool UsingGamepad=false, WaitForPedals=false;
     bool Testing=false, Lights=true, Braking=false;
     void CarLights(bool Brake);
     int32 Room=0, View=0, Height=0, Step=-1, TestStep=0, Contacts=0;
-    double Speed=0, Clock=0, Steer=0, Spin=0, LookSensitivity=.32, Orbit=0, Pitch=-12;
+    static constexpr double RestPitch=-12.;
+    double Speed=0, Clock=0, Steer=0, Spin=0, LookSensitivity=.32, Orbit=0, Pitch=RestPitch;
+    FVector2D StickView=FVector2D::ZeroVector;
+    double ReturnTime=0.;
+    void CenterView();
     void UpdateChase(double Dt);
     void SetSpeedRamp(bool Enabled);
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
